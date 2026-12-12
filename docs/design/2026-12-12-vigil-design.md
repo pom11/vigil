@@ -118,6 +118,15 @@ apps/Vigil       SwiftUI app, targets VigilMac + VigiliOS, link VigilCore/Hikvis
   credential bad for that device until the user re-enters it. HTTP, RTSP and event
   reconnects all check the mark first. No path ever sends the same bad credential
   twice. Pinned by FakeCam's lockout counter in tests.
+- **RTSP-only devices (measured on the first real site, 2026-12-12):** devices behind
+  NAT often expose RTSP (554) but not the HTTP API (ISAPI/VAPIX), sometimes only the
+  closed Hikvision SDK port 8000. A device can therefore have `http_port = 0`. Then:
+  channels are discovered by an authenticated RTSP DESCRIBE of `<n>01` for
+  `n = 1...max_channels`: 404 means an empty slot, and **gaps are normal** (a live NVR
+  had channels 1,3,4,5,6,8). Codec and resolution come from the session description /
+  first SPS. The snapshot is a decoded keyframe (Phase 2). Events, PTZ and admin
+  checks report `unavailable (no HTTP API)` instead of failing. Port 8000 (HCNetSDK) is
+  never used. The lockout guard covers RTSP auth exactly like HTTP.
 - **Discovery** (`vigil discover`): Hikvision SADP (UDP 37020 multicast probe), Axis
   Bonjour `_axis-video._tcp` (NWBrowser), ONVIF WS-Discovery (UDP 3702). It only lists
   devices; adding one is always explicit.

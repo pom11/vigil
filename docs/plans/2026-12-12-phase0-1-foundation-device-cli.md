@@ -26,7 +26,9 @@ Foundation XMLParser/JSONDecoder; Security; Network.
   `<device>/<channel>`.
 - Secrets never in config, logs, errors, test fixtures, or `--json` output.
 - TEST-NET addresses only in tracked files (192.0.2.0/24, 198.51.100.0/24,
-  203.0.113.0/24).
+  203.0.113.0/24). Real device hosts live only in the local config; `scripts/check.sh`
+  also fails if any `host` from the local config (when present) appears in tracked
+  files or the PR diff.
 - No automatic retry after an auth failure (lockout guard).
 - HTTP timeouts: connect 5 s, request 15 s; the alertStream is exempt (Phase 3).
 - Every command supports `--json` (stable keys, snake_case).
@@ -42,6 +44,9 @@ Foundation XMLParser/JSONDecoder; Security; Network.
    the same parsed model (Task 1.5).
 5. An unreachable host → a `timeout` error within 6 s and exit code 3, no hang
    (Task 1.4, surfaced by 1.9).
+6. A NAT'd device with RTSP reachable and no HTTP API → `probe` succeeds in
+   rtsp-only mode with gaps listed as empty; `doctor` warns `no HTTP API` instead of
+   failing (Tasks 1.6b, 1.11).
 
 ---
 
@@ -121,7 +126,9 @@ tests `Tests/VigilCoreTests/ConfigTests.swift`, `LayoutTests.swift`.
 - `public struct VigilConfig: Codable, Sendable { var devices: [DeviceConfig] }` with
   `static func load(from: URL) throws -> VigilConfig`, `func save(to: URL) throws`,
   `static var defaultURL: URL`.
-- `public struct DeviceConfig: Codable, Sendable { id: String; vendor: Vendor; host: String; port: Int?; tls: Bool; username: String; tlsPin: String?; name: String? }`,
+- `public struct DeviceConfig: Codable, Sendable { id: String; vendor: Vendor; host: String; httpPort: Int?; rtspPort: Int; tls: Bool; username: String; tlsPin: String?; name: String?; maxChannels: Int }`
+  (TOML keys snake_case; `http_port = 0` or absent means no HTTP API; `rtsp_port` defaults to 554;
+  `max_channels` defaults to 16),
   `public enum Vendor: String, Codable, Sendable { case hikvision, axis }`.
 - `public struct Layout: Codable, Sendable { name: String; preset: String?; grid: [Int]?; cells: [Cell] }`,
   `public struct Cell: Codable, Sendable { camera: String; row: Int; col: Int; rowspan: Int; colspan: Int; profile: String? }`,
@@ -210,6 +217,23 @@ contains `NVR` or InputProxy answers 200) → channels from InputProxy, streams 
       (review focus 2); `testRTSPURLHasNoCredentials`; `testSnapshotHitsPictureEndpoint`.
 - [ ] Commit `feat(hikvision): ISAPI driver`.
 
+### Task 1.6b: RTSP-only channel discovery (devices without an HTTP API)
+**Files:** create `Sources/VigilStream/RTSPProbe.swift`; test `Tests/VigilStreamTests/RTSPProbeTests.swift`.
+Links IPCamKit (first use; start + stop only, no frames).
+**Produces:** `public struct RTSPProbe: Sendable { func probeChannels(device: DeviceConfig, secrets: SecretStore, guard: LockoutGuard) async throws -> [ProbedChannel] }`,
+`ProbedChannel { number: Int; main: StreamProfile?; sub: StreamProfile?; empty: Bool }`.
+Rules: probe `<n>01` and `<n>02` for `n = 1...maxChannels`, at most 4 in flight. A 404
+means an empty slot and probing continues (gaps are normal). The **first** auth
+rejection calls `markRejected` and stops all probing at once (lockout guard). Codec
+and resolution come from IPCamKit's description. The Hikvision driver uses this when
+`httpPort` is nil/0; `probe` then reports `api = "rtsp-only"`.
+- [ ] Tests against the local RTSP test source (`scripts/teststream.sh`, paths
+      aliased to `/Streaming/Channels/101`, `/102`, `/301`, `/302`; `201` absent):
+      `testGapsAreEmptyNotErrors` (channels 1 and 3 found, 2 empty);
+      `testAuthRejectStopsProbe` (wrong password → exactly one failed DESCRIBE across the
+      whole probe, measured on the test server's auth log); `testCodecAndResolution`.
+- [ ] Commit `feat(stream): RTSP-only channel discovery`.
+
 ### Task 1.7: VAPIX models (parse only)
 **Files:** create `Sources/VigilAxis/VAPIXModels.swift`; fixtures `Tests/Fixtures/axis/`
 (`basicdeviceinfo.json`, `apidiscovery.json`, `streamprofile_list.json`,
@@ -236,7 +260,7 @@ when the device has none. RTSP:
 **Files:** create `Sources/vigil/DeviceCommand.swift`, `Sources/vigil/Output.swift`;
 test `Tests/vigilTests/DeviceCommandTests.swift` (run the command structs
 in-process with a temp `VIGIL_CONFIG` and `MemorySecretStore`).
-Commands: `device add <id> --vendor hikvision|axis --host H [--port P] [--tls] --user U [--password-stdin]`
+Commands: `device add <id> --vendor hikvision|axis --host H [--http-port P|--no-http] [--rtsp-port P] [--tls] --user U [--password-stdin]`
 (prompts with echo off otherwise; on TLS, shows the fingerprint and asks to pin, or
 uses `--pin <hex>`); `device ls`; `device rm <id>` (also deletes the Keychain item);
 `device probe <id>`. Exit codes: 0 ok, 2 usage, 3 network/timeout, 4 auth rejected,
@@ -282,7 +306,8 @@ adds devices.
 
 ### Task 1.13: Phase 1 acceptance (operator devices)
 **Files:** create `scripts/acceptance.sh` (phase 1 section), `docs/acceptance.md`.
-With the lab devices added by the operator, it runs `device probe`, `snap`
+With the operator's devices in the local config (first one: a Hikvision NVR reachable
+over RTSP only, 6 live channels with gaps), it runs `device probe`, `snap`
 (main + sub) and `doctor` on each device, plus the lockout check (add a throwaway
 device entry with a wrong password, run `probe` twice, then read the device log via
 the operator: exactly one failed login).
