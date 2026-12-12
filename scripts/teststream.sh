@@ -12,7 +12,11 @@
 # Usage:
 #   scripts/teststream.sh start    pull + run mediamtx, publish /main and /sub
 #   scripts/teststream.sh stop     kill the publishers, remove the container
-#   scripts/teststream.sh status   show what is running and the two URLs
+#   scripts/teststream.sh status   show what is running and the two URLs (rc 0
+#                                  always — it is a report, not a verdict)
+#   scripts/teststream.sh check    liveness verdict for scripts/check.sh:
+#                                  rc 0 only when mediamtx + both publishers
+#                                  are up, else rc 1 naming what is missing
 set -euo pipefail
 
 IMAGE="bluenviron/mediamtx:1.22.1"
@@ -144,9 +148,30 @@ cmd_status() {
   printf '  rtsp://127.0.0.1:%s/sub    testsrc2 640x360,  H.265\n' "$PORT"
 }
 
+cmd_check() {
+  # The liveness contract, owned here because the state (the container, the
+  # pidfiles) is owned here. `status` above stays a human report at rc 0 — a
+  # caller that needs a verdict MUST call `check`, never read `status`.
+  # rc 0 only when every component is verified up; rc 1 names what is missing.
+  local missing="" n
+  if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
+    missing="${missing}mediamtx (docker not reachable), "
+  elif ! container_running; then
+    missing="${missing}mediamtx, "
+  fi
+  for n in main sub; do
+    publisher_alive "$n" || missing="${missing}publisher $n, "
+  done
+  if [ -n "$missing" ]; then
+    die "not up — missing: ${missing%, }"
+  fi
+  log "up — mediamtx + publisher main + publisher sub"
+}
+
 case "${1:-}" in
   start)  cmd_start ;;
   stop)   cmd_stop ;;
   status) cmd_status ;;
-  *) die "usage: scripts/teststream.sh start|stop|status" ;;
+  check)  cmd_check ;;
+  *) die "usage: scripts/teststream.sh start|stop|status|check" ;;
 esac
