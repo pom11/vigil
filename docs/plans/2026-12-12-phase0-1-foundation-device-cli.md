@@ -62,7 +62,7 @@ Foundation XMLParser/JSONDecoder; Security; Network.
 - [ ] Commit `chore: package skeleton`.
 
 ### Task 0.2: CI + hygiene gate
-**Files:** create `.github/workflows/ci.yml`, `scripts/hygiene.sh`,
+**Files:** create `.github/workflows/ci.yml`, `scripts/check.sh`, `scripts/hygiene.sh`,
 `scripts/tests/hygiene_test.sh`.
 - [ ] `hygiene_test.sh` builds a temp git repo with fixtures and asserts
       `hygiene.sh` exits 1 for each of: an address in each RFC 1918 private range
@@ -72,8 +72,13 @@ Foundation XMLParser/JSONDecoder; Security; Network.
       concatenation), so the gate never trips on its own test file.
 - [ ] Implement `hygiene.sh` over `git ls-files` plus `git log --format=%B` of the
       PR range.
-- [ ] `ci.yml` jobs `build-test` (macOS runner, select Xcode 27,
-      `swift build && swift test`) and `hygiene`, on `pull_request` and `push: main`.
+- [ ] `scripts/check.sh` (the **battery**, one command for workers, the orchestrator
+      and CI): runs build, test, hygiene, the diff scrub against `origin/main`, and (from
+      Phase 2) the test-stream smoke when `VIGIL_STREAM_SMOKE=1`. It prints a table
+      `step | rc | detail` (test count, warning count) and exits non-zero if any step
+      fails. `--quick` skips tests.
+- [ ] `ci.yml` jobs `build-test` (macOS runner, select Xcode 27, runs
+      `scripts/check.sh`) and `hygiene`, on `pull_request` and `push: main`.
 - [ ] Verify: the PR shows both checks green. Commit `ci: build-test + hygiene gate`.
 
 ### Task 0.3: FakeCam (Digest + lockout counter)
