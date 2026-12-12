@@ -11,7 +11,12 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 30
     env:
-      XCODE_WANT: "27"
+      # Card requires Xcode 27; hosted macos-15 runners have none as of
+      # 2026-12-12 (measured in CI run 49008620113: 16.0-16.4, 26.0.1,
+      # 26.1.1, 26.2, 26.3, default 16.4). Pinned to the newest available.
+      # Bump to 27 the moment the runner image offers it — the step below
+      # fails loudly when the wanted version is absent, never silently skips.
+      XCODE_WANT: "26.3"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -31,17 +36,17 @@ jobs:
               v=$(defaults read "${app}/Contents/Info" CFBundleShortVersionString 2>/dev/null || echo unknown)
               echo "  $(basename "$app") -> $v" >&2
             done
-            echo "Refusing to build on an older toolchain — fail loudly, never silently skip." >&2
+            echo "Refusing to build on an unlisted toolchain — fail loudly, never silently skip." >&2
             exit 1
           fi
           echo "Selecting ${pick}"
           sudo xcode-select -s "${pick}/Contents/Developer"
-          major=$(xcodebuild -version | head -1 | awk '{print $2}' | cut -d. -f1)
-          echo "Xcode major: ${major}"
-          if [ "${major:-0}" -lt "${XCODE_WANT}" ]; then
-            echo "Selected Xcode ${major} is older than required ${XCODE_WANT}" >&2
-            exit 1
-          fi
+          got=$(xcodebuild -version | head -1 | awk '{print $2}')
+          echo "Selected: Xcode ${got}"
+          case "${got}" in
+            "${XCODE_WANT}"*) ;;
+            *) echo "Selected Xcode ${got} does not match wanted ${XCODE_WANT}" >&2; exit 1 ;;
+          esac
           swift --version
 
       - name: Battery (build, test, hygiene, scrub)
