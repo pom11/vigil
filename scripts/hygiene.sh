@@ -13,7 +13,7 @@
 # Env:     VIGIL_LOG_RANGE   git log rev-args whose commit messages are scanned
 #                           IN ADDITION to the HEAD commit (empty = HEAD only).
 #                           Split on whitespace, e.g. "origin/main..HEAD" or
-#                           "HEAD~1 --not HEAD".
+#                           a single rev like "HEAD~1".
 # Exit:    0 clean | 1 violation or usage error.
 #
 # Every forbidden pattern is assembled at runtime from fragments, so no
@@ -38,9 +38,9 @@ RULE_NAMES="priv10 priv172 priv192 coauthor generated pem"
 rule_pattern() {
   case $1 in
     priv10)    printf '10%s%s%s%s%s%s' "$D" "$N" "$D" "$N" "$D" "$N" ;;
-    priv172)   printf '172%s(1[6-9]|2[0-9]|3[01])%s%s%s%s' "$D" "$N" "$D" "$N" ;;
-    priv192)   printf '192%s168%s%s%s%s' "$D" "$N" "$D" "$N" ;;
-    coauthor)  printf 'Co-aut'; printf 'ored-by:' ;;
+    priv172)   printf '172%s(1[6-9]|2[0-9]|3[01])%s%s%s%s' "$D" "$D" "$N" "$D" "$N" ;;
+    priv192)   printf '192%s168%s%s%s%s' "$D" "$D" "$N" "$D" "$N" ;;
+    coauthor)  printf 'Co-aut'; printf 'hored-by:' ;;
     generated) printf 'Gener'; printf 'ated (with|by)' ;;
     pem)       printf -- '-----BEGIN '; printf '[^-]*PRIV'; printf 'ATE KEY-----' ;;
     *) return 2 ;;

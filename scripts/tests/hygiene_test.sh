@@ -120,7 +120,7 @@ commit_repo "$d" "initial $TRAIL_CA"
 printf 'more\n' >>"$d/seed.txt"
 git -C "$d" add .
 commit_repo "$d" "second: clean message"
-got=$(VIGIL_LOG_RANGE="HEAD~1 --not HEAD" bash "$HYGIENE" "$d" >/dev/null 2>&1; printf '%s' "$?")
+got=$(VIGIL_LOG_RANGE="HEAD~1" bash "$HYGIENE" "$d" >/dev/null 2>&1; printf '%s' "$?")
 expect_rc "logrange_covers_first" 1 "$got"
 got=$(VIGIL_LOG_RANGE="HEAD~1..HEAD" bash "$HYGIENE" "$d" >/dev/null 2>&1; printf '%s' "$?")
 expect_rc "logrange_only_second" 0 "$got"

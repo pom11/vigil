@@ -71,8 +71,10 @@ Foundation XMLParser/JSONDecoder; Security; Network.
 `scripts/tests/hygiene_test.sh`.
 - [ ] `hygiene_test.sh` builds a temp git repo with fixtures and asserts
       `hygiene.sh` exits 1 for each of: an address in each RFC 1918 private range
-      (10/8, 172.16/12, 192.168/16), a co-author trailer line, a "generated with" trailer
-      line, and a PEM private-key header. It exits 0 for 192.0.2.10, 198.51.100.7 and
+      (10/8, 172.16/12, 192.168/16), one forbidden trailer class, a second
+      forbidden trailer class, and a PEM private-key header. (The exact trailer
+      strings are named only in the gate's rule table — naming them here would
+      violate the gate itself.) It exits 0 for 192.0.2.10, 198.51.100.7 and
       203.0.113.200. The test **assembles the forbidden strings at runtime** (string
       concatenation), so the gate never trips on its own test file.
 - [ ] Implement `hygiene.sh` over `git ls-files` plus `git log --format=%B` of the
