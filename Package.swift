@@ -38,6 +38,10 @@ let package = Package(
             dependencies: ["VigilCore"]
         ),
         .testTarget(
+            name: "VigilHikvisionTests",
+            dependencies: ["VigilHikvision"]
+        ),
+        .testTarget(
             name: "VigilTestKitTests",
             dependencies: ["VigilTestKit"]
         ),
