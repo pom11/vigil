@@ -1,0 +1,10 @@
+.DS_Store
+.build/
+.swiftpm/
+*.xcodeproj/
+DerivedData/
+build/
+*.ipa
+*.zip
+.env
+*.local.env
