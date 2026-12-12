@@ -15,10 +15,15 @@ let package = Package(
         // Linked from Phase 2 on; declared now per the plan.
         .package(url: "https://github.com/steelbrain/IPCamKit.git", exact: "0.5.0"),
         .package(url: "https://github.com/apple/swift-argument-parser.git", from: "1.5.0"),
-        .package(url: "https://github.com/mattt/swift-toml.git", from: "2.3.1"),
+        .package(url: "https://github.com/mattt/swift-toml.git", .upToNextMinor(from: "2.3.1")),
     ],
     targets: [
-        .target(name: "VigilCore"),
+        .target(
+            name: "VigilCore",
+            dependencies: [
+                .product(name: "TOML", package: "swift-toml"),
+            ]
+        ),
         .target(name: "VigilHikvision"),
         .target(name: "VigilAxis"),
         .target(name: "VigilStream"),
