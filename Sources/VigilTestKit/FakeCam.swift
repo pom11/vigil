@@ -64,6 +64,12 @@ public final class FakeCam: Sendable {
     nonisolated(unsafe) private var requestsStorage: [RecordedRequest] = []
     nonisolated(unsafe) private var failedAuthStorage = 0
     nonisolated(unsafe) private var listener: NWListener?
+    /// Nonces issued and not yet consumed. FakeCam nonces are one-shot:
+    /// see `challengeHeaderValue` for the full rule.
+    nonisolated(unsafe) private var issuedNoncesStorage: Set<String> = []
+    /// Armed by `expireCurrentNonce()`; the next challenge carries
+    /// `stale="true"` and clears it.
+    nonisolated(unsafe) private var nextChallengeStale = false
 
     public init(username: String, password: String, algorithm: FakeDigestAlgorithm = .md5) {
         self.username = username
@@ -107,23 +113,31 @@ public final class FakeCam: Sendable {
         let listener = try NWListener(using: params, on: .any)
         self.listener = listener
 
+        let once = StartOnce<URL>()
         return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<URL, Error>) in
-            // Every callback below runs on one serial queue (the listener's),
-            // so the listener-identity guard alone makes the resume exactly-once.
+            // Every path funnels through `once`, and it is the ONLY
+            // exactly-once gate -- a listener identity guard is not one:
+            // the same listener keeps reporting state after `.ready`
+            // (`.failed` on a later drop, `.cancelled` from `stop()`), and
+            // resuming an already-resumed continuation crashes the test
+            // process. A `.cancelled` that arrives after `stop()` has
+            // already cleared `self.listener` must still resume (with an
+            // error), or this await would hang forever.
             listener.newConnectionHandler = { [weak self] connection in
                 self?.handle(connection)
             }
-            listener.stateUpdateHandler = { [weak self, listener] state in
-                guard self?.listener === listener else { return }   // resumed once already
+            listener.stateUpdateHandler = { state in
                 switch state {
                 case .ready:
                     let port = listener.port?.rawValue ?? 0
                     let url = URL(string: "http://127.0.0.1:\(port)")!
-                    cont.resume(returning: url)
+                    once.resume(cont, with: .success(url))
                 case .failed(let error):
-                    cont.resume(throwing: FakeCamError.listenerFailed(error.localizedDescription))
+                    once.resume(cont, with: .failure(
+                        FakeCamError.listenerFailed(error.localizedDescription)))
                 case .cancelled:
-                    cont.resume(throwing: FakeCamError.listenerFailed("cancelled before ready"))
+                    once.resume(cont, with: .failure(
+                        FakeCamError.listenerFailed("cancelled before ready")))
                 default:
                     break
                 }
@@ -132,13 +146,33 @@ public final class FakeCam: Sendable {
         }
     }
 
-    /// Stop listening and drop all connections. Idempotent.
+    /// Stop listening and drop all connections. Idempotent. Safe to call
+    /// while a `start()` is still in flight: the pending `start()` then
+    /// resolves with a `FakeCamError.listenerFailed`.
     public func stop() {
         stateLock.lock()
         let listener = self.listener
         self.listener = nil
         stateLock.unlock()
         listener?.cancel()
+    }
+
+    /// Test hook for the stale-nonce client path (Task 1.4,
+    /// `testStaleNonceRetriesOnce`): expires the currently-valid nonces
+    /// and arms the next 401 challenge this fake sends with
+    /// `stale="true"` (RFC 7616 §2.2).
+    ///
+    /// After calling this, a client re-answering with an expired nonce is
+    /// refused as an unknown-nonce attempt (it counts toward
+    /// `failedAuthCount`) and receives a fresh challenge carrying
+    /// `stale="true"` -- the signal a Digest client uses to retry exactly
+    /// once, treating the exchange as a server-side expiry rather than a
+    /// wrong password.
+    public func expireCurrentNonce() {
+        stateLock.lock()
+        issuedNoncesStorage.removeAll()
+        nextChallengeStale = true
+        stateLock.unlock()
     }
 
     // MARK: - Connection handling
@@ -216,17 +250,30 @@ public final class FakeCam: Sendable {
                   on: connection)
             return
         }
-        let secret = "\(password)"
         let expected = DigestExpectations(
-            username: username, secret: secret,
+            username: username, secret: password,
             realm: Self.realm, method: method, algorithm: algorithm)
-        guard digestVerifies(header: authHeader, expected: expected) else {
+        // The nonce set and the full request target are the server-side
+        // bindings: a fabricated or spent nonce, or a uri other than this
+        // request's target, is a failed auth attempt -- exactly what a
+        // real device rejects -- not a route miss.
+        stateLock.lock()
+        let validNonces = issuedNoncesStorage
+        stateLock.unlock()
+        guard let parsed = try? parseDigestAuthorization(authHeader),
+              digestVerifies(parsed: parsed, expected: expected,
+                             requestTarget: target, issuedNonces: validNonces) else {
             bumpFailedAuth()
             write(response(status: 401, contentType: "text/plain; charset=utf-8",
                            body: Data("unauthorized\n".utf8),
                            extraHeaders: ["WWW-Authenticate": challengeHeaderValue()]),
                   on: connection)
             return
+        }
+        if let nonce = parsed.nonce {
+            stateLock.lock()
+            issuedNoncesStorage.remove(nonce)   // one-shot; see challengeHeaderValue
+            stateLock.unlock()
         }
 
         stateLock.lock()
@@ -252,14 +299,33 @@ public final class FakeCam: Sendable {
 
     // MARK: - Wire format
 
-    /// One fresh nonce per challenge; the nonce is random, so a captured
-    /// response header cannot be replayed to another challenge.
+    /// One fresh random nonce per challenge, remembered until a verified
+    /// response consumes it.
+    ///
+    /// Nonce rule -- the strictest a device could apply, so no bug that
+    /// passes this fake can cost a real lockout attempt: **one-shot**.
+    /// An issued nonce authenticates at most ONE request; re-presenting
+    /// the same Authorization header afterwards fails, as does a nonce
+    /// FakeCam never issued. Both count toward `failedAuthCount`. Only
+    /// under this rule is it true that a captured response header cannot
+    /// be replayed.
+    ///
+    /// When a test has expired the current nonce
+    /// (`expireCurrentNonce()`), the challenge also carries
+    /// `stale="true"` (RFC 7616 §2.2), consuming that one-shot marker.
     private func challengeHeaderValue() -> String {
         var nonceBytes = [UInt8](repeating: 0, count: 16)
         for i in nonceBytes.indices { nonceBytes[i] = UInt8.random(in: 0...255) }
         let nonce = nonceBytes.map { String(format: "%02x", $0) }.joined()
-        return "Digest realm=\"\(Self.realm)\", nonce=\"\(nonce)\", "
+        stateLock.lock()
+        issuedNoncesStorage.insert(nonce)
+        let stale = nextChallengeStale
+        nextChallengeStale = false
+        stateLock.unlock()
+        var value = "Digest realm=\"\(Self.realm)\", nonce=\"\(nonce)\", "
             + "qop=\"auth\", algorithm=\(algorithm.rawValue), charset=\"UTF-8\""
+        if stale { value += ", stale=\"true\"" }
+        return value
     }
 
     private func response(status: Int, contentType: String, body: Data,
@@ -345,5 +411,29 @@ public final class FakeCam: Sendable {
         case 500: return "Internal Server Error"
         default: return "Status"
         }
+    }
+}
+
+/// An exactly-once gate for a checked continuation. `FakeCam.start()` uses
+/// it because an NWListener reports state changes for the life of the
+/// object, well past the `.ready` the caller awaits: a later `.failed` or
+/// `.cancelled` would otherwise resume an already-resumed continuation,
+/// which is fatal in Swift. The first call resumes; every later one is
+/// dropped. Internal, not private, so FakeCamTests can drive it directly.
+final class StartOnce<Value: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var resumed = false
+
+    /// Resumes `cont` unless something already has. Returns whether this
+    /// call was the one that resumed.
+    @discardableResult
+    func resume(_ cont: CheckedContinuation<Value, Error>,
+                with result: Result<Value, Error>) -> Bool {
+        lock.lock()
+        guard !resumed else { lock.unlock(); return false }
+        resumed = true
+        lock.unlock()
+        cont.resume(with: result)
+        return true
     }
 }

@@ -5,7 +5,9 @@
 // implementations agreeing on the wire is the oracle; one shared one is not.
 //
 // Scope: RFC 7616 `qop="auth"` only, algorithms MD5 and SHA-256, no sess
-// variants, no stale handling -- exactly what the fake ever issues.
+// variants. The `stale` attribute is issued (by FakeCam, under the
+// FakeCam.expireCurrentNonce test hook) but never consumed here: the fake
+// is the server, and `stale` is a hint from server to client.
 
 import CryptoKit
 import Foundation
@@ -57,16 +59,56 @@ public struct DigestExpectations: Sendable {
     }
 }
 
-/// Returns `true` only when `header` carries well-formed fields and its
-/// `response` matches the digest computed over the expectations. The caller
+/// Returns `true` only when `header` is well-formed, passes the two
+/// server-binding checks whose arguments were supplied, and its `response`
+/// matches the digest computed over the expectations. The caller
 /// (`FakeCam`) counts both malformed and mismatched attempts as failed auth.
-public func digestVerifies(header: String, expected: DigestExpectations) -> Bool {
+///
+/// - Parameters:
+///   - requestTarget: the full request target from the request line (path
+///     plus query), when the caller has one. If non-nil, the parsed `uri`
+///     must equal it exactly -- a real device rejects a digest signed for
+///     a different `uri` than the request being made, and the
+///     client-supplied `uri` alone proves nothing about which request the
+///     client actually sent.
+///   - issuedNonces: the set of nonces this server has issued and not yet
+///     consumed, when the caller has it. If non-nil, the parsed `nonce`
+///     must be a member: a fabricated or already-spent nonce then fails
+///     without any password-keyed digest being consulted at all. The
+///     caller consumes a nonce on verified success.
+///
+/// Both checks are optional parameters, not global state, so a test can
+/// still verify a header it hand-built against a server whose nonces or
+/// request line it does not hold (pass nothing for the check to skip).
+public func digestVerifies(header: String,
+                           expected: DigestExpectations,
+                           requestTarget: String? = nil,
+                           issuedNonces: Set<String>? = nil) -> Bool {
     guard let parsed = try? parseDigestAuthorization(header) else { return false }
+    return digestVerifies(parsed: parsed, expected: expected,
+                          requestTarget: requestTarget, issuedNonces: issuedNonces)
+}
+
+/// The same check for a header the caller has already parsed -- what
+/// `FakeCam` calls, since it parses anyway to consume the nonce.
+public func digestVerifies(parsed: DigestAuthRequest,
+                           expected: DigestExpectations,
+                           requestTarget: String? = nil,
+                           issuedNonces: Set<String>? = nil) -> Bool {
     guard let username = parsed.username,
           let nonce = parsed.nonce,
           let uri = parsed.uri,
           let response = parsed.response else { return false }
     guard username == expected.username else { return false }
+    // A nonce we never issued (or already spent -- FakeCam nonces are
+    // one-shot, see FakeCam.challengeHeaderValue) is a failed attempt,
+    // checked before the password-keyed digest so an unknown nonce can
+    // never probe it.
+    if let issuedNonces, !issuedNonces.contains(nonce) { return false }
+    // A digest signed for a uri other than the request actually sent is
+    // rejected even though it is self-consistent -- the client picked both
+    // sides. Compare against the full target, path plus query.
+    if let requestTarget, uri != requestTarget { return false }
     // Only qop="auth" is ever issued, so only qop="auth" is accepted back.
     // The accepted value is also a field of the digest, so it is bound and
     // passed down rather than discarded by the guard.
