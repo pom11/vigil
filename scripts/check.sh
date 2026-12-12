@@ -8,8 +8,9 @@
 #   scrub    forbidden-string scan of the diff vs the base + local-config
 #            host check: any `host` value from the local config that appears
 #            in tracked files or the diff fails (value never printed)
-#   smoke    RTSP test-source status; runs ONLY when VIGIL_STREAM_SMOKE=1
-#            (Phase 2 expands this into the full probe smoke)
+#   smoke    RTSP test-source liveness (scripts/teststream.sh check); runs ONLY
+#            when VIGIL_STREAM_SMOKE=1 (Phase 2 expands this into the full
+#            probe smoke)
 #
 # Prints a `step | rc | detail` table (test count, warning count) and exits
 # non-zero if any step fails.
@@ -173,12 +174,20 @@ fi
 if only smoke; then
   if [ "${VIGIL_STREAM_SMOKE:-0}" = "1" ]; then
     if [ -f "$SELF_DIR/teststream.sh" ]; then
-      bash "$SELF_DIR/teststream.sh" status >/dev/null 2>&1
+      # `check`, NOT `status`: cmd_status is a human report and returns rc 0 no
+      # matter what it finds, so a smoke step that read it could never fail.
+      # cmd_check owns the verdict (rc 0 only when mediamtx + both publishers
+      # are verified up) and names the missing component on stderr.
+      mout=$(bash "$SELF_DIR/teststream.sh" check 2>&1)
       mrc=$?
       if [ "$mrc" -eq 0 ]; then
         mdet="test source up (full probe smoke lands with Phase 2)"
       else
-        mdet="VIGIL_STREAM_SMOKE=1 but teststream status rc=$mrc"
+        mdet=$(printf '%s\n' "$mout" | grep -v '^[[:space:]]*$' | tail -1)
+        if [ -z "$mdet" ]; then
+          mdet="test source down (teststream check printed nothing)"
+        fi
+        mdet="${mdet} (rc=${mrc})"
       fi
     else
       mrc=2
