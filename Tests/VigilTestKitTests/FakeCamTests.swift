@@ -1,0 +1,220 @@
+// FakeCam acceptance tests (plan Task 0.3). Deliberately raw: a bare BSD
+// socket in, raw HTTP/1.1 out, parsed by hand. That keeps the test honest --
+// URLSession would rewrite or hide the very headers (401 +
+// WWW-Authenticate) these tests assert on.
+
+import Foundation
+import XCTest
+@testable import VigilTestKit
+
+final class FakeCamTests: XCTestCase {
+
+    func testUnauthenticatedGets401WithChallenge() async throws {
+        let cam = FakeCam(username: "admin", password: "s3cret")
+        let url = try await cam.start()
+        defer { cam.stop() }
+
+        let response = try rawExchange(port: url.port!, requestLine: "GET /hello HTTP/1.1")
+        let lines = response.components(separatedBy: "\r\n")
+        XCTAssertEqual(lines.first, "HTTP/1.1 401 Unauthorized")
+
+        let challenge = try challengeOf(response)
+        XCTAssertTrue(challenge.hasPrefix("Digest "), challenge)
+        XCTAssertTrue(challenge.contains("realm="), challenge)
+        XCTAssertTrue(challenge.contains("nonce="), challenge)
+        XCTAssertTrue(challenge.contains("qop=\"auth\""), challenge)
+        XCTAssertTrue(challenge.contains("algorithm=MD5"), challenge)
+        // The bare handshake is not a wrong-credential attempt.
+        XCTAssertEqual(cam.failedAuthCount, 0)
+        XCTAssertEqual(cam.requests.count, 0)
+    }
+
+    func testCorrectDigestGets200() async throws {
+        let cam = FakeCam(username: "admin", password: "s3cret")
+        cam.route("GET", "/hello", contentType: "application/json",
+                  body: Data(#"{"ok":true}"#.utf8))
+        let url = try await cam.start()
+        defer { cam.stop() }
+        let port = try XCTUnwrap(url.port)
+
+        // 1) Unauthenticated GET to collect the server's realm + nonce.
+        let challenge = try challengeOf(
+            try rawExchange(port: port, requestLine: "GET /hello HTTP/1.1"))
+
+        // 2) Hand-build the Authorization header from the challenge.
+        let header = try authorizationHeader(challenge: challenge, method: "GET",
+                                             uri: "/hello", username: "admin", pw: "s3cret")
+        let response = try rawExchange(port: port, requestLine: "GET /hello HTTP/1.1",
+                                       extraHeaders: ["Authorization": header])
+        let lines = response.components(separatedBy: "\r\n")
+        XCTAssertEqual(lines.first, "HTTP/1.1 200 OK")
+        let contentLength = try XCTUnwrap(
+            Int((headerValue(lines, "content-length") ?? "").trimmingCharacters(in: .whitespaces)))
+        let separator = Data("\r\n\r\n".utf8)
+        let bodyStart = try XCTUnwrap(firstRange(of: separator, in: Data(response.utf8))).upperBound
+        let bodyBytes = Array(Data(response.utf8)[bodyStart...]).prefix(contentLength)
+        let body = String(decoding: Data(bodyBytes), as: UTF8.self)
+        XCTAssertEqual(body, #"{"ok":true}"#)
+
+        // A correct Digest client (challenge + one retry) leaves the
+        // lockout counter untouched -- the invariant the guard leans on.
+        XCTAssertEqual(cam.failedAuthCount, 0)
+        XCTAssertEqual(cam.requests.count, 1)
+        let recorded = try XCTUnwrap(cam.requests.first)
+        XCTAssertEqual(recorded.method, "GET")
+        XCTAssertEqual(recorded.path, "/hello")
+    }
+
+    func testWrongPasswordIncrementsFailedAuthCount() async throws {
+        let cam = FakeCam(username: "admin", password: "s3cret")
+        let url = try await cam.start()
+        defer { cam.stop() }
+        let port = try XCTUnwrap(url.port)
+        XCTAssertEqual(cam.failedAuthCount, 0)
+
+        let challenge = try challengeOf(
+            try rawExchange(port: port, requestLine: "GET /hello HTTP/1.1"))
+        let header = try authorizationHeader(challenge: challenge, method: "GET",
+                                             uri: "/hello", username: "admin",
+                                             pw: "not-the-secret")
+        let response = try rawExchange(port: port, requestLine: "GET /hello HTTP/1.1",
+                                       extraHeaders: ["Authorization": header])
+        XCTAssertEqual(response.components(separatedBy: "\r\n").first,
+                       "HTTP/1.1 401 Unauthorized")
+        XCTAssertEqual(cam.failedAuthCount, 1)
+    }
+
+    /// The RFC 7616 §3.9.1 published vectors -- a request the RFC itself
+    /// spells out, with the two `response` values quoted from the RFC, not
+    /// produced by this code. These two literals are the only expected
+    /// values in this file anchored to the outside world: a formula that
+    /// drops or reorders any field (this file once omitted `qop`) fails
+    /// here even while every other test in this suite stays green.
+    /// All parameters are the RFC's public example values: user Mufasa,
+    /// realm "http-auth@example.org", secret "Circle of Life",
+    /// GET /dir/index.html, nc 00000001, qop auth, the nonce/cnonce below.
+    func testRFC7616Section391PublishedResponses() {
+        let vector: (FakeDigestAlgorithm) -> String = { algo in
+            digestResponse(algorithm: algo,
+                           username: "Mufasa", realm: "http-auth@example.org",
+                           secret: "Circle of Life",
+                           method: "GET", uri: "/dir/index.html",
+                           nonce: "7ypf/xlj9XXwfDPEoM4URrv/xwf94BcCAzFZH4GiTo0v",
+                           nc: "00000001",
+                           cnonce: "f2/wE4q74E6zIJEtWaHKaf5wv/H5QzzpXusqGemxURZJ",
+                           qop: "auth")
+        }
+        XCTAssertEqual(vector(.md5), "8ca523f5e9506fed4657c9700eebdbec")
+        XCTAssertEqual(vector(.sha256),
+                       "753927fa0e85d155564e2e272a28d1802ca10daf4496794697cf8db5856cb6c1")
+    }
+}
+
+// MARK: - Wire helpers
+
+private func rawExchange(port: Int, requestLine: String,
+                         extraHeaders: [String: String] = [:]) throws -> String {
+    let fd = socket(AF_INET, SOCK_STREAM, 0)
+    guard fd >= 0 else { throw PosixError(what: "socket", code: errno) }
+    defer { close(fd) }
+
+    var timeout = timeval(tv_sec: 3, tv_usec: 0)
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+    var nosigpipe: Int32 = 1
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosigpipe, socklen_t(MemoryLayout<Int32>.size))
+
+    var addr = sockaddr_in()
+    addr.sin_family = sa_family_t(AF_INET)
+    addr.sin_port = in_port_t(UInt16(port)).bigEndian
+    addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+    let connectResult = withUnsafePointer(to: &addr) { ptr in
+        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+        }
+    }
+    guard connectResult == 0 else { throw PosixError(what: "connect", code: errno) }
+
+    var request = requestLine + "\r\n"
+    request += "Host: 127.0.0.1:\(port)\r\n"
+    for (name, value) in extraHeaders {
+        request += "\(name): \(value)\r\n"
+    }
+    request += "Connection: close\r\n\r\n"
+
+    let bytes = [UInt8](request.utf8)
+    var sent = 0
+    while sent < bytes.count {
+        let n = bytes[sent...].withUnsafeBytes { raw in
+            send(fd, raw.baseAddress, raw.count, 0)
+        }
+        if n < 0, errno == EINTR { continue }
+        guard n > 0 else { throw PosixError(what: "send", code: errno) }
+        sent += n
+    }
+
+    var received = Data()
+    var buffer = [UInt8](repeating: 0, count: 8192)
+    readLoop: while true {
+        let n = recv(fd, &buffer, buffer.count, 0)
+        switch n {
+        case 0: break readLoop
+        case ..<0:
+            if errno == EINTR { continue readLoop }
+            break readLoop      // timeout or peer reset: take what we have
+        default:
+            received.append(contentsOf: buffer[0..<n])
+        }
+    }
+    return String(decoding: received, as: UTF8.self)
+}
+
+private func firstRange(of pattern: Data, in data: Data) -> Range<Data.Index>? {
+    let haystack = [UInt8](data)
+    let needle = [UInt8](pattern)
+    guard haystack.count >= needle.count else { return nil }
+    var i = 0
+    while i + needle.count <= haystack.count {
+        if Array(haystack[i..<(i + needle.count)]) == needle {
+            return i..<(i + needle.count)
+        }
+        i += 1
+    }
+    return nil
+}
+
+private func headerValue(_ headerLines: [String], _ name: String) -> String? {
+    headerLines.first { $0.lowercased().hasPrefix(name.lowercased() + ":") }?
+        .dropFirst(name.count + 1)
+        .trimmingCharacters(in: .whitespaces)
+}
+
+private func challengeOf(_ response: String) throws -> String {
+    let lines = response.components(separatedBy: "\r\n")
+    return try XCTUnwrap(
+        headerValue(lines, "www-authenticate"),
+        "no WWW-Authenticate header in:\n\(response)")
+}
+
+/// Parse the challenge, compute the digest with the server-side oracle,
+/// hand-assemble the Authorization header.
+private func authorizationHeader(challenge: String, method: String, uri: String,
+                                 username: String, pw: String) throws -> String {
+    let parsed = try parseDigestAuthorization(challenge)
+    let serverRealm = try XCTUnwrap(parsed.realm)
+    let serverNonce = try XCTUnwrap(parsed.nonce)
+    let algo = FakeDigestAlgorithm(rawValue: parsed.algorithm ?? "MD5") ?? .md5
+    let response = digestResponse(algorithm: algo,
+                                  username: username, realm: serverRealm, secret: pw,
+                                  method: method, uri: uri,
+                                  nonce: serverNonce, nc: "00000001", cnonce: "testcnonce",
+                                  qop: "auth")
+    return "Digest username=\"\(username)\", realm=\"\(serverRealm)\", "
+        + "nonce=\"\(serverNonce)\", uri=\"\(uri)\", qop=auth, nc=00000001, "
+        + "cnonce=\"testcnonce\", response=\"\(response)\""
+}
+
+private struct PosixError: Error {
+    let what: String
+    let code: Int32
+}
