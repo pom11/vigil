@@ -22,6 +22,11 @@
 #          VIGIL_SCRUB_BASE   diff base (default: origin/main)
 #          VIGIL_CONFIG       config path (default:
 #                            ~/Library/Application Support/vigil/vigil.toml)
+#          VIGIL_TEST_TRANSCRIPT  test-step seam for scripts/tests/
+#                            testcount_test.sh: count from this captured
+#                            `swift test` transcript instead of running
+#                            the suite (the suite verdict is not exercised
+#                            on this path; count column only)
 #          VIGIL_STREAM_SMOKE run the smoke step when =1
 #
 # bash 3.2 (macOS default): no nested process substitution, no
@@ -85,9 +90,25 @@ if ! only test; then
 elif [ "$QUICK" -eq 1 ]; then
   step_add test - "skipped (--quick)"
 else
-  tstout=$(swift test 2>&1)
-  trc=$?
-  tcount=$(printf '%s\n' "$tstout" | grep -oE 'Executed [0-9]+ tests?' | tail -1 | awk '{print $2}')
+  if [ -n "${VIGIL_TEST_TRANSCRIPT:-}" ]; then
+    # Seam for scripts/tests/testcount_test.sh: replay a captured
+    # transcript so the count column is pinned offline. Never the
+    # production path — the suite verdict stays with `swift test`.
+    tstout=$(cat "$VIGIL_TEST_TRANSCRIPT" 2>&1)
+    trc=$?
+  else
+    tstout=$(swift test 2>&1)
+    trc=$?
+  fi
+  # Whole-run count: every executed case prints exactly one
+  #   Test Case '-[Bundle.Suite case]' passed|failed (X seconds).
+  # line, so the count is right for any number of test targets. The old
+  # `grep 'Executed N' | tail -1` kept a single per-target aggregate
+  # (under-reported once a second target existed), and summing every
+  # `Executed N tests` line double-counts (SwiftPM prints per-suite
+  # aggregates *and* a per-target aggregate). A skipped case printed as
+  # `skipped` is not an executed case and is not counted.
+  tcount=$(printf '%s\n' "$tstout" | grep -cE "^Test Case '.*' (passed|failed)" || true)
   [ -n "$tcount" ] || tcount=0
   twarn=$(printf '%s\n' "$tstout" | grep -c 'warning:' || true)
   if [ "$trc" -eq 0 ]; then

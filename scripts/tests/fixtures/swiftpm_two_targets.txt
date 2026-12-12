@@ -1,0 +1,28 @@
+Test Suite 'All tests' started at 2026-12-12 23:55:13.216.
+Test Suite 'VigilTestKitTests.xctest' started at 2026-12-12 23:55:13.222.
+Test Suite 'FakeCamTests' started at 2026-12-12 23:55:13.222.
+Test Case '-[VigilTestKitTests.FakeCamTests testCorrectDigestGets200]' started.
+Test Case '-[VigilTestKitTests.FakeCamTests testCorrectDigestGets200]' passed (0.004 seconds).
+Test Case '-[VigilTestKitTests.FakeCamTests testUnauthenticatedGets401WithChallenge]' started.
+Test Case '-[VigilTestKitTests.FakeCamTests testUnauthenticatedGets401WithChallenge]' passed (0.001 seconds).
+Test Case '-[VigilTestKitTests.FakeCamTests testWrongPasswordIncrementsFailedAuthCount]' started.
+Test Case '-[VigilTestKitTests.FakeCamTests testWrongPasswordIncrementsFailedAuthCount]' passed (0.002 seconds).
+Test Suite 'FakeCamTests' passed at 2026-12-12 23:55:13.229.
+	 Executed 3 tests, with 0 failures (0 unexpected) in 0.006 (0.007) seconds
+Test Suite 'VigilTestKitTests.xctest' passed at 2026-12-12 23:55:13.229.
+	 Executed 3 tests, with 0 failures (0 unexpected) in 0.006 (0.007) seconds
+Test Suite 'All tests' passed at 2026-12-12 23:55:13.229.
+	 Executed 3 tests, with 0 failures (0 unexpected) in 0.006 (0.013) seconds
+Test Suite 'All tests' started at 2026-12-12 23:55:13.291.
+Test Suite 'VigilCoreTests.xctest' started at 2026-12-12 23:55:13.296.
+Test Suite 'VersionTests' started at 2026-12-12 23:55:13.296.
+Test Case '-[VigilCoreTests.VersionTests testVersionIsSemver]' started.
+Test Case '-[VigilCoreTests.VersionTests testVersionIsSemver]' passed (0.001 seconds).
+Test Suite 'VersionTests' passed at 2026-12-12 23:55:13.297.
+	 Executed 1 test, with 0 failures (0 unexpected) in 0.001 (0.001) seconds
+Test Suite 'VigilCoreTests.xctest' passed at 2026-12-12 23:55:13.297.
+	 Executed 1 test, with 0 failures (0 unexpected) in 0.001 (0.001) seconds
+Test Suite 'All tests' passed at 2026-12-12 23:55:13.297.
+	 Executed 1 test, with 0 failures (0 unexpected) in 0.001 (0.005) seconds
+✔ Test run with 0 tests in 0 suites passed after 0.001 seconds.
+✔ Test run with 0 tests in 0 suites passed after 0.001 seconds.
