@@ -1,0 +1,152 @@
+#!/usr/bin/env bash
+# vigil local RTSP test source.
+#
+# Runs mediamtx in a throwaway docker container (OrbStack or any working docker
+# context) and two host-side ffmpeg publishers feeding it a synthetic pattern:
+#
+#   rtsp://127.0.0.1:8554/main   testsrc2 1920x1080, H.264
+#   rtsp://127.0.0.1:8554/sub    testsrc2 640x360,  H.265
+#
+# Nothing here touches real devices. Everything is killed by `stop`.
+#
+# Usage:
+#   scripts/teststream.sh start    pull + run mediamtx, publish /main and /sub
+#   scripts/teststream.sh stop     kill the publishers, remove the container
+#   scripts/teststream.sh status   show what is running and the two URLs
+set -euo pipefail
+
+IMAGE="bluenviron/mediamtx:1.22.1"
+NAME="vigil-mediamtx"
+PORT=8554
+STATE_DIR="${TMPDIR:-/tmp}/vigil-teststream"
+
+log() { printf 'teststream: %s\n' "$*"; }
+die() { printf 'teststream: %s\n' "$*" >&2; exit 1; }
+
+need_docker() {
+  command -v docker >/dev/null 2>&1 || die "docker not found — install OrbStack (https://orbstack.dev)"
+  docker info >/dev/null 2>&1 || die "docker daemon not reachable — start OrbStack first"
+}
+
+need_ffmpeg() {
+  command -v ffmpeg >/dev/null 2>&1 || die "ffmpeg not found — brew install ffmpeg"
+}
+
+container_exists() {
+  [[ -n "$(docker ps -a -q --filter "name=^${NAME}$" 2>/dev/null)" ]]
+}
+
+container_running() {
+  [[ -n "$(docker ps -q --filter "name=^${NAME}$" 2>/dev/null)" ]]
+}
+
+publisher_alive() {
+  local pidfile="$STATE_DIR/$1.pid" pid
+  [[ -f "$pidfile" ]] || return 1
+  pid="$(cat "$pidfile")"
+  [[ -n "$pid" ]] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  # pid reuse guard: only count it while the pid really is our ffmpeg
+  [[ "$(ps -p "$pid" -o comm= 2>/dev/null)" == ffmpeg ]]
+}
+
+wait_rtsp_port() {
+  local i
+  for i in $(seq 1 60); do
+    if (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null; then
+      return 0
+    fi
+    container_running || die "mediamtx container died — check: docker logs $NAME"
+    sleep 0.5
+  done
+  die "rtsp port $PORT never opened — check: docker logs $NAME"
+}
+
+cmd_start() {
+  need_docker
+  need_ffmpeg
+  container_running && die "$NAME already running — scripts/teststream.sh stop first"
+  publisher_alive main && die "main publisher already running — scripts/teststream.sh stop first"
+  publisher_alive sub && die "sub publisher already running — scripts/teststream.sh stop first"
+  mkdir -p "$STATE_DIR"
+
+  log "pulling $IMAGE"
+  docker pull -q "$IMAGE" >/dev/null
+  log "starting $NAME (rtsp :$PORT)"
+  docker run -d --rm --name "$NAME" -p "${PORT}:8554" "$IMAGE" >/dev/null
+  wait_rtsp_port
+
+  log "publishing main -> rtsp://127.0.0.1:${PORT}/main (1920x1080 H.264)"
+  nohup ffmpeg -nostdin -loglevel warning \
+    -re -f lavfi -i testsrc2=size=1920x1080:rate=30 \
+    -c:v libx264 -preset veryfast -tune zerolatency -pix_fmt yuv420p -g 30 \
+    -f rtsp -rtsp_transport tcp "rtsp://127.0.0.1:${PORT}/main" \
+    >"$STATE_DIR/main.log" 2>&1 &
+  echo $! >"$STATE_DIR/main.pid"
+
+  log "publishing sub -> rtsp://127.0.0.1:${PORT}/sub (640x360 H.265)"
+  nohup ffmpeg -nostdin -loglevel warning \
+    -re -f lavfi -i testsrc2=size=640x360:rate=30 \
+    -c:v libx265 -preset veryfast -pix_fmt yuv420p -g 30 \
+    -f rtsp -rtsp_transport tcp "rtsp://127.0.0.1:${PORT}/sub" \
+    >"$STATE_DIR/sub.log" 2>&1 &
+  echo $! >"$STATE_DIR/sub.pid"
+
+  sleep 2
+  local n
+  for n in main sub; do
+    if ! publisher_alive "$n"; then
+      tail -n 5 "$STATE_DIR/$n.log" >&2 || true
+      die "publisher $n exited early — see $STATE_DIR/$n.log"
+    fi
+  done
+  log "up. verify: ffprobe rtsp://127.0.0.1:${PORT}/main"
+}
+
+cmd_stop() {
+  local n pid
+  for n in main sub; do
+    if publisher_alive "$n"; then
+      pid="$(cat "$STATE_DIR/$n.pid")"
+      log "stopping $n publisher (pid $pid)"
+      kill "$pid" 2>/dev/null || true
+    fi
+    rm -f "$STATE_DIR/$n.pid"
+  done
+  if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1 && container_exists; then
+    log "stopping $NAME"
+    docker stop "$NAME" >/dev/null 2>&1 || true
+    docker rm -f "$NAME" >/dev/null 2>&1 || true
+  fi
+  log "stopped"
+}
+
+cmd_status() {
+  if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+    if container_running; then
+      log "mediamtx: running ($IMAGE, rtsp :$PORT)"
+    else
+      log "mediamtx: not running"
+    fi
+  else
+    log "mediamtx: unknown (docker not reachable)"
+  fi
+  local n
+  for n in main sub; do
+    if publisher_alive "$n"; then
+      log "publisher $n: running (pid $(cat "$STATE_DIR/$n.pid"))"
+    else
+      log "publisher $n: not running"
+    fi
+  done
+  printf '\n'
+  printf '  rtsp://127.0.0.1:%s/main   testsrc2 1920x1080, H.264\n' "$PORT"
+  printf '  rtsp://127.0.0.1:%s/sub    testsrc2 640x360,  H.265\n' "$PORT"
+}
+
+case "${1:-}" in
+  start)  cmd_start ;;
+  stop)   cmd_stop ;;
+  status) cmd_status ;;
+  *) die "usage: scripts/teststream.sh start|stop|status" ;;
+esac
