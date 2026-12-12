@@ -124,6 +124,11 @@ got=$(VIGIL_LOG_RANGE="HEAD~1" bash "$HYGIENE" "$d" >/dev/null 2>&1; printf '%s'
 expect_rc "logrange_covers_first" 1 "$got"
 got=$(VIGIL_LOG_RANGE="HEAD~1..HEAD" bash "$HYGIENE" "$d" >/dev/null 2>&1; printf '%s' "$?")
 expect_rc "logrange_only_second" 0 "$got"
+# A range whose rev-args do not resolve (a fresh repo has no origin remote)
+# must fail loudly: the old `|| true` returned rc 0 with the commit scan
+# never run — the gate reporting success while having skipped half its job.
+got=$(VIGIL_LOG_RANGE="origin/main..HEAD" bash "$HYGIENE" "$d" >/dev/null 2>&1; printf '%s' "$?")
+expect_rc "logrange_bogus_ref" 1 "$got"
 
 # --- check.sh scrub: forbidden string arriving in the diff ---------------------
 d=$(new_repo scrub_add)
@@ -137,7 +142,7 @@ d=$(new_repo scrub_host)
 add_and_commit "$d" device.txt "front gate device at $LOCAL_HOST"
 CFG="$WORKROOT/cfg.toml"
 printf '[[devices]]\nhost = "%s"\n' "$LOCAL_HOST" >"$CFG"
-out=$(VIGIL_CHECK_ONLY=scrub VIGIL_CHECK_DIR="$d" VIL_CONFIG_UNUSED=1 VIGIL_SCRUB_BASE=HEAD~1 \
+out=$(VIGIL_CHECK_ONLY=scrub VIGIL_CHECK_DIR="$d" VIGIL_SCRUB_BASE=HEAD~1 \
   VIGIL_CONFIG="$CFG" bash "$CHECK" 2>&1; printf 'RC=%s' "$?")
 rc=${out##*RC=}
 body=${out%RC=*}

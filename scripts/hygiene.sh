@@ -13,7 +13,9 @@
 # Env:     VIGIL_LOG_RANGE   git log rev-args whose commit messages are scanned
 #                           IN ADDITION to the HEAD commit (empty = HEAD only).
 #                           Split on whitespace, e.g. "origin/main..HEAD" or
-#                           a single rev like "HEAD~1".
+#                           a single rev like "HEAD~1". Rev-args that do not
+#                           resolve are a usage error: the gate names the
+#                           range and exits 1 rather than skip its scan.
 # Exit:    0 clean | 1 violation or usage error.
 #
 # Every forbidden pattern is assembled at runtime from fragments, so no
@@ -120,7 +122,14 @@ RANGE=${VIGIL_LOG_RANGE:-}
 msgs=$(git log -1 --format=%B 2>/dev/null || true)
 if [ -n "$RANGE" ]; then
   # Unquoted on purpose: a range is rev-args ("A..B", "A --not B").
-  extra=$(git log --format=%B $RANGE 2>/dev/null || true)
+  # If the rev-args do not resolve, the commit-message half of this gate
+  # cannot run: name the range (never message bodies, never a match) and
+  # fail loudly. Swallowing rc 128 here would print "hygiene: clean" off a
+  # scan that silently skipped every commit message — a fail-open gate.
+  if ! extra=$(git log --format=%B $RANGE 2>/dev/null); then
+    echo "hygiene: cannot resolve VIGIL_LOG_RANGE: $RANGE" >&2
+    exit 1
+  fi
   msgs="${msgs}
 ${extra}"
 fi
