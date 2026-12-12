@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  build-test:
+    name: build-test
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      XCODE_WANT: "27"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Select Xcode ${{ env.XCODE_WANT }}
+        run: |
+          set -u
+          pick=""
+          for app in "/Applications/Xcode_${XCODE_WANT}.app" /Applications/Xcode_${XCODE_WANT}*.app; do
+            if [ -d "$app" ]; then pick="$app"; break; fi
+          done
+          if [ -z "$pick" ]; then
+            echo "Xcode ${XCODE_WANT} is not installed on this runner. Installed Xcodes:" >&2
+            for app in /Applications/Xcode*.app; do
+              [ -d "$app" ] || continue
+              v=$(defaults read "${app}/Contents/Info" CFBundleShortVersionString 2>/dev/null || echo unknown)
+              echo "  $(basename "$app") -> $v" >&2
+            done
+            echo "Refusing to build on an older toolchain — fail loudly, never silently skip." >&2
+            exit 1
+          fi
+          echo "Selecting ${pick}"
+          sudo xcode-select -s "${pick}/Contents/Developer"
+          major=$(xcodebuild -version | head -1 | awk '{print $2}' | cut -d. -f1)
+          echo "Xcode major: ${major}"
+          if [ "${major:-0}" -lt "${XCODE_WANT}" ]; then
+            echo "Selected Xcode ${major} is older than required ${XCODE_WANT}" >&2
+            exit 1
+          fi
+          swift --version
+
+      - name: Battery (build, test, hygiene, scrub)
+        run: bash scripts/check.sh
+
+  hygiene:
+    name: hygiene
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Ensure origin/main exists
+        run: git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+
+      - name: Hygiene gate
+        env:
+          VIGIL_LOG_RANGE: origin/main..HEAD
+        run: bash scripts/hygiene.sh .
