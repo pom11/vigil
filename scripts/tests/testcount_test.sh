@@ -117,11 +117,26 @@ fz="$WORKROOT/no_cases.txt"
 echo "Build complete! (0.50 seconds)" >"$fz"
 expect_count no_case_lines_0 0 "$fz"
 
-# --- captured real transcript ---------------------------------------------------
+# --- captured real transcripts --------------------------------------------------
 if [ -f "$FIX/swiftpm_two_targets.txt" ]; then
   expect_count captured_real_run 4 "$FIX/swiftpm_two_targets.txt"
 else
   printf 'FAIL %-22s missing %s\n' "captured_real_run" "$FIX/swiftpm_two_targets.txt"
+  failn=$((failn + 1))
+fi
+
+# swift-testing output is a DIFFERENT shape: per-case lines are
+#   ✔ Test <name>() passed after X seconds.   (pass)
+#   ✘ Test <name>() failed after X seconds with N issue(s).   (fail)
+# — no `Test Case '...'` lines at all, so an XCTest-only count reports
+# 0 for a swift-testing run: the silent under-report this row exists to
+# prevent. The fixture pairs 2 real swift-testing lines (captured; the
+# `recorded an issue` detail line and the run-summary line kept to prove
+# neither inflates the count) with 4 XCTest cases: 4 + 2 = 6.
+if [ -f "$FIX/swiftpm_xctest_plus_swifttesting.txt" ]; then
+  expect_count swifttesting_counted 6 "$FIX/swiftpm_xctest_plus_swifttesting.txt"
+else
+  printf 'FAIL %-22s missing %s\n' "swifttesting_counted" "$FIX/swiftpm_xctest_plus_swifttesting.txt"
   failn=$((failn + 1))
 fi
 
