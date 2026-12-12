@@ -1,0 +1,32 @@
+Test Suite 'All tests' started at 2026-12-13 00:05:13.216.
+Test Suite 'VigilCoreTests.xctest' started at 2026-12-13 00:05:13.222.
+Test Suite 'ConfigTests' started at 2026-12-13 00:05:13.222.
+Test Case '-[VigilCoreTests.ConfigTests testRoundTripDevices]' started.
+Test Case '-[VigilCoreTests.ConfigTests testRoundTripDevices]' passed (0.004 seconds).
+Test Case '-[VigilCoreTests.ConfigTests testRejectsBadDeviceId]' started.
+Test Case '-[VigilCoreTests.ConfigTests testRejectsBadDeviceId]' passed (0.001 seconds).
+Test Suite 'ConfigTests' passed at 2026-12-13 00:05:13.229.
+	 Executed 2 tests, with 0 failures (0 unexpected) in 0.006 (0.007) seconds
+Test Suite 'VigilCoreTests.xctest' passed at 2026-12-13 00:05:13.229.
+	 Executed 2 tests, with 0 failures (0 unexpected) in 0.006 (0.007) seconds
+Test Suite 'All tests' passed at 2026-12-13 00:05:13.229.
+	 Executed 2 tests, with 0 failures (0 unexpected) in 0.006 (0.013) seconds
+Test Suite 'All tests' started at 2026-12-13 00:05:13.291.
+Test Suite 'VigilCoreTests.xctest' started at 2026-12-13 00:05:13.296.
+Test Suite 'LayoutTests' started at 2026-12-13 00:05:13.296.
+Test Case '-[VigilCoreTests.LayoutTests testPreset2x2Has4Cells]' started.
+Test Case '-[VigilCoreTests.LayoutTests testPreset2x2Has4Cells]' passed (0.001 seconds).
+Test Case '-[VigilCoreTests.LayoutTests testOverlapRejected]' started.
+Test Case '-[VigilCoreTests.LayoutTests testOverlapRejected]' passed (0.002 seconds).
+Test Suite 'LayoutTests' passed at 2026-12-13 00:05:13.297.
+	 Executed 2 tests, with 0 failures (0 unexpected) in 0.001 (0.001) seconds
+Test Suite 'VigilCoreTests.xctest' passed at 2026-12-13 00:05:13.297.
+	 Executed 2 tests, with 0 failures (0 unexpected) in 0.001 (0.001) seconds
+Test Suite 'All tests' passed at 2026-12-13 00:05:13.297.
+	 Executed 2 tests, with 0 failures (0 unexpected) in 0.001 (0.005) seconds
+◇ Test run started.
+↳ Testing Library Version: 2403
+✔ Test addsOne() passed after 0.001 seconds.
+✘ Test failsOnce() recorded an issue at STTests.swift:5:26: Expectation failed: addOne(1) == 99
+✘ Test failsOnce() failed after 0.001 seconds with 1 issue.
+✘ Test run with 2 tests in 0 suites failed after 0.001 seconds with 1 issue.
