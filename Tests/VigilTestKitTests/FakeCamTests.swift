@@ -84,6 +84,140 @@ final class FakeCamTests: XCTestCase {
         XCTAssertEqual(cam.failedAuthCount, 1)
     }
 
+    // MARK: - Strictness (Task 0.3c): the fake rejects what a real device rejects
+
+    /// A header signed for `/hello` but sent on a request for `/other` is
+    /// self-consistent -- only a server that compares `uri=` against the
+    /// actual request target catches it. A real device rejects; so must
+    /// the oracle.
+    func testWrongUriIsAFailedAuthAttempt() async throws {
+        let cam = FakeCam(username: "admin", password: "s3cret")
+        cam.route("GET", "/hello", contentType: "application/json",
+                  body: Data(#"{"ok":true}"#.utf8))
+        let url = try await cam.start()
+        defer { cam.stop() }
+        let port = try XCTUnwrap(url.port)
+
+        let challenge = try challengeOf(
+            try rawExchange(port: port, requestLine: "GET /hello HTTP/1.1"))
+        let header = try authorizationHeader(challenge: challenge, method: "GET",
+                                             uri: "/hello", username: "admin",
+                                             pw: "s3cret")
+        let response = try rawExchange(port: port, requestLine: "GET /other HTTP/1.1",
+                                       extraHeaders: ["Authorization": header])
+        XCTAssertEqual(response.components(separatedBy: "\r\n").first,
+                       "HTTP/1.1 401 Unauthorized")
+        XCTAssertEqual(cam.failedAuthCount, 1)
+        XCTAssertEqual(cam.requests.count, 0)
+    }
+
+    /// A nonce FakeCam never issued must fail like a wrong password does,
+    /// not pass because the digest happens to be self-consistent.
+    func testUnknownNonceIsAFailedAuthAttempt() async throws {
+        let cam = FakeCam(username: "admin", password: "s3cret")
+        cam.route("GET", "/hello", contentType: "application/json",
+                  body: Data(#"{"ok":true}"#.utf8))
+        let url = try await cam.start()
+        defer { cam.stop() }
+        let port = try XCTUnwrap(url.port)
+
+        _ = try challengeOf(
+            try rawExchange(port: port, requestLine: "GET /hello HTTP/1.1"))
+
+        // Hand-build a header around a fabricated nonce -- all other
+        // fields, and the digest over them, are otherwise correct.
+        let fabricated = "f017deadbeef017deadbeef017de"
+        let responseValue = digestResponse(algorithm: .md5,
+                                           username: "admin", realm: FakeCam.realm,
+                                           secret: "s3cret",
+                                           method: "GET", uri: "/hello",
+                                           nonce: fabricated, nc: "00000001",
+                                           cnonce: "testcnonce", qop: "auth")
+        let header = "Digest username=\"admin\", realm=\"\(FakeCam.realm)\", "
+            + "nonce=\"\(fabricated)\", uri=\"/hello\", qop=auth, nc=00000001, "
+            + "cnonce=\"testcnonce\", response=\"\(responseValue)\""
+        let response = try rawExchange(port: port, requestLine: "GET /hello HTTP/1.1",
+                                       extraHeaders: ["Authorization": header])
+        XCTAssertEqual(response.components(separatedBy: "\r\n").first,
+                       "HTTP/1.1 401 Unauthorized")
+        XCTAssertEqual(cam.failedAuthCount, 1)
+        XCTAssertEqual(cam.requests.count, 0)
+    }
+
+    /// The Task 1.4 client path end-to-end against the fake:
+    /// `expireCurrentNonce()` makes the next challenge carry
+    /// `stale="true"`, and the one retry that answers that challenge
+    /// succeeds.
+    func testStaleNoncePath() async throws {
+        let cam = FakeCam(username: "admin", password: "s3cret")
+        cam.route("GET", "/hello", contentType: "text/plain", body: Data("pong".utf8))
+        let url = try await cam.start()
+        defer { cam.stop() }
+        let port = try XCTUnwrap(url.port)
+
+        // 1) Collect a challenge, then expire its nonce via the hook.
+        let challenge1 = try challengeOf(
+            try rawExchange(port: port, requestLine: "GET /hello HTTP/1.1"))
+        cam.expireCurrentNonce()
+
+        // 2) Re-answer with the expired nonce: refused as a failed
+        //    attempt, and the fresh challenge carries stale="true".
+        let header1 = try authorizationHeader(challenge: challenge1, method: "GET",
+                                              uri: "/hello", username: "admin",
+                                              pw: "s3cret")
+        let response2 = try rawExchange(port: port, requestLine: "GET /hello HTTP/1.1",
+                                        extraHeaders: ["Authorization": header1])
+        XCTAssertEqual(response2.components(separatedBy: "\r\n").first,
+                       "HTTP/1.1 401 Unauthorized")
+        let challenge2 = try challengeOf(response2)
+        XCTAssertTrue(challenge2.contains("stale=\"true\""), challenge2)
+
+        // 3) The single retry with the fresh nonce authenticates.
+        let header2 = try authorizationHeader(challenge: challenge2, method: "GET",
+                                              uri: "/hello", username: "admin",
+                                              pw: "s3cret")
+        let response3 = try rawExchange(port: port, requestLine: "GET /hello HTTP/1.1",
+                                        extraHeaders: ["Authorization": header2])
+        XCTAssertEqual(response3.components(separatedBy: "\r\n").first,
+                       "HTTP/1.1 200 OK")
+        // Only the expired-nonce attempt hit the lockout counter.
+        XCTAssertEqual(cam.failedAuthCount, 1)
+        XCTAssertEqual(cam.requests.count, 1)
+    }
+
+    // MARK: - start()/stop() exactly-once (Task 0.3c)
+
+    /// Regression for the double-resume crash: the listener keeps
+    /// reporting state after `.ready`, so `start()` funnels every state
+    /// through `StartOnce`. This drives the gate directly -- first resume
+    /// wins, the second is dropped; without the gate, the second resume
+    /// here aborts the test process.
+    func testStartOnceDropsEveryResumeAfterTheFirst() async throws {
+        let value: String = try await withCheckedThrowingContinuation {
+            (cont: CheckedContinuation<String, Error>) in
+            let once = StartOnce<String>()
+            XCTAssertTrue(once.resume(cont, with: .success("first")))
+            XCTAssertFalse(once.resume(cont, with: .failure(FakeCamError.alreadyStarted)))
+        }
+        XCTAssertEqual(value, "first")
+    }
+
+    /// Regression for the hang: `stop()` before `.ready` used to clear
+    /// `self.listener`, and the then-blocked identity guard left the
+    /// pending `start()` unresolved forever. Whoever wins the race,
+    /// `start()` must return or throw -- never hang.
+    func testStopDuringStartNeverHangs() async throws {
+        let cam = FakeCam(username: "admin", password: "s3cret")
+        async let started = cam.start()
+        cam.stop()
+        do {
+            _ = try await started      // .ready won: a URL
+        } catch is FakeCamError {
+            // stop() won: resolved with an error, as documented.
+        }
+        cam.stop()   // idempotent, in case start() won
+    }
+
     /// The RFC 7616 §3.9.1 published vectors -- a request the RFC itself
     /// spells out, with the two `response` values quoted from the RFC, not
     /// produced by this code. These two literals are the only expected
