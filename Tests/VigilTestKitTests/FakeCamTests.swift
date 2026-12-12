@@ -83,6 +83,31 @@ final class FakeCamTests: XCTestCase {
                        "HTTP/1.1 401 Unauthorized")
         XCTAssertEqual(cam.failedAuthCount, 1)
     }
+
+    /// The RFC 7616 §3.9.1 published vectors -- a request the RFC itself
+    /// spells out, with the two `response` values quoted from the RFC, not
+    /// produced by this code. These two literals are the only expected
+    /// values in this file anchored to the outside world: a formula that
+    /// drops or reorders any field (this file once omitted `qop`) fails
+    /// here even while every other test in this suite stays green.
+    /// All parameters are the RFC's public example values: user Mufasa,
+    /// realm "http-auth@example.org", secret "Circle of Life",
+    /// GET /dir/index.html, nc 00000001, qop auth, the nonce/cnonce below.
+    func testRFC7616Section391PublishedResponses() {
+        let vector: (FakeDigestAlgorithm) -> String = { algo in
+            digestResponse(algorithm: algo,
+                           username: "Mufasa", realm: "http-auth@example.org",
+                           secret: "Circle of Life",
+                           method: "GET", uri: "/dir/index.html",
+                           nonce: "7ypf/xlj9XXwfDPEoM4URrv/xwf94BcCAzFZH4GiTo0v",
+                           nc: "00000001",
+                           cnonce: "f2/wE4q74E6zIJEtWaHKaf5wv/H5QzzpXusqGemxURZJ",
+                           qop: "auth")
+        }
+        XCTAssertEqual(vector(.md5), "8ca523f5e9506fed4657c9700eebdbec")
+        XCTAssertEqual(vector(.sha256),
+                       "753927fa0e85d155564e2e272a28d1802ca10daf4496794697cf8db5856cb6c1")
+    }
 }
 
 // MARK: - Wire helpers
@@ -182,7 +207,8 @@ private func authorizationHeader(challenge: String, method: String, uri: String,
     let response = digestResponse(algorithm: algo,
                                   username: username, realm: serverRealm, secret: pw,
                                   method: method, uri: uri,
-                                  nonce: serverNonce, nc: "00000001", cnonce: "testcnonce")
+                                  nonce: serverNonce, nc: "00000001", cnonce: "testcnonce",
+                                  qop: "auth")
     return "Digest username=\"\(username)\", realm=\"\(serverRealm)\", "
         + "nonce=\"\(serverNonce)\", uri=\"\(uri)\", qop=auth, nc=00000001, "
         + "cnonce=\"testcnonce\", response=\"\(response)\""

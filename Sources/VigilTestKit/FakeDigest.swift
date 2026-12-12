@@ -68,25 +68,36 @@ public func digestVerifies(header: String, expected: DigestExpectations) -> Bool
           let response = parsed.response else { return false }
     guard username == expected.username else { return false }
     // Only qop="auth" is ever issued, so only qop="auth" is accepted back.
-    guard parsed.qop == "auth", let nc = parsed.nc, let cnonce = parsed.cnonce else { return false }
+    // The accepted value is also a field of the digest, so it is bound and
+    // passed down rather than discarded by the guard.
+    guard let qop = parsed.qop, qop == "auth",
+          let nc = parsed.nc, let cnonce = parsed.cnonce else { return false }
     let computed = digestResponse(
         algorithm: expected.algorithm,
         username: username, realm: expected.realm, secret: expected.secret,
         method: expected.method, uri: uri,
-        nonce: nonce, nc: nc, cnonce: cnonce
+        nonce: nonce, nc: nc, cnonce: cnonce, qop: qop
     )
     return computed.caseInsensitiveCompare(response) == .orderedSame
 }
 
-/// The RFC 7616 §3.2.2.1 response computation for qop="auth" (also usable by
-/// tests to hand-build a client header against FakeCam).
+/// The RFC 7616 §3.4.1 response computation (qop="auth" form). The field
+/// order is normative:
+///
+///     response = H("<ha1>:<unq(nonce)>:<nc>:<unq(cnonce)>:<unq(qop)>:<ha2>")
+///
+/// with `ha1 = H("<username>:<realm>:<secret>")` (RFC 7616 §3.4.2) and
+/// `ha2 = H("<method>:<uri>")` (§3.4.3). `qop` is a field of the digest,
+/// not just a filter: pass the qop value being verified. Also usable by
+/// tests to hand-build a client header against FakeCam.
 public func digestResponse(algorithm: FakeDigestAlgorithm,
                            username: String, realm: String, secret: String,
                            method: String, uri: String,
-                           nonce: String, nc: String, cnonce: String) -> String {
+                           nonce: String, nc: String, cnonce: String,
+                           qop: String) -> String {
     let ha1 = hashValue(algorithm, "\(username):\(realm):\(secret)")
     let ha2 = hashValue(algorithm, "\(method):\(uri)")
-    return hashValue(algorithm, "\(ha1):\(nonce):\(nc):\(cnonce):\(ha2)")
+    return hashValue(algorithm, "\(ha1):\(nonce):\(nc):\(cnonce):\(qop):\(ha2)")
 }
 
 // MARK: - Hashing
