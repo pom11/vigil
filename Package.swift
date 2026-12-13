@@ -28,7 +28,7 @@ let package = Package(
         // DeviceConfig + DeviceHTTPClient, so the dependency is load-bearing.
         // It stays one-directional: VigilCore never names a vendor.
         .target(name: "VigilHikvision", dependencies: ["VigilCore"]),
-        .target(name: "VigilAxis"),
+        .target(name: "VigilAxis", dependencies: ["VigilCore"]),
         .target(name: "VigilStream"),
         .target(name: "VigilDecode"),
         .target(name: "VigilTerm"),
@@ -43,7 +43,7 @@ let package = Package(
         ),
         .testTarget(
             name: "VigilAxisTests",
-            dependencies: ["VigilAxis"]
+            dependencies: ["VigilAxis", "VigilCore", "VigilTestKit"]
         ),
         .testTarget(
             name: "VigilCoreTests",
