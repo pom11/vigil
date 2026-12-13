@@ -1,0 +1,11 @@
+{
+  "ApiDiscovery": {
+    "Api": [
+      { "name": "basic_device_info", "version": 1.2, "uri": "/doc/root" },
+      { "name": "media_control_2", "version": 2.76, "uri": "/doc/root" },
+      { "name": "param_control", "version": 1.4, "uri": "/doc/root" },
+      { "name": "stream_profile", "version": 1.2, "uri": "/doc/root" }
+    ],
+    "DocRoot": "/doc/root"
+  }
+}
