@@ -118,13 +118,11 @@ extension WSDiscovery {
                 default: break
                 }
             }
-            // A scope's own path can name a vendor (`.../type/axis...`) when no
-            // manufacturer scope is present. Checked only as a fallback, and
-            // over the raw list, so a `name/Gate` scope cannot invent a vendor.
-            if vendor == nil, let lowercased = raw.lowercased().range(of: "axis") {
-                _ = lowercased
-                vendor = .axis
-            }
+            // No vendor-specific fallback over the whole raw list. An earlier
+            // draft scanned it for "axis", which matched any token containing
+            // those four letters — a scope like
+            // `onvif://www.onvif.org/location/axis-junction` named an Axis
+            // camera. A vendor is claimed only by the `manufacturer` scope.
         }
 
         /// Percent-decode one scope value, `+` as space included — the ONVIF
@@ -135,14 +133,15 @@ extension WSDiscovery {
             return plusFixed.removingPercentEncoding ?? value
         }
 
-        /// A vendor named in a scope value, or nil. Only the two this project
-        /// drives have a spelling worth recognising.
+        /// A vendor named as a scope VALUE, or nil.
+        ///
+        /// Exact-or-prefix, never substring: a scope path segment is a token,
+        /// and matching "axis" inside "taxis" would invent an Axis. Only the
+        /// two families this project drives have a spelling worth knowing.
         static func vendor(in value: String) -> Vendor? {
-            switch value.lowercased() {
-            case _ where value.lowercased().contains("axis"): return .axis
-            case _ where value.lowercased().contains("hikvision"): return .hikvision
-            default: return nil
-            }
+            let lower = value.lowercased()
+            guard lower.hasPrefix("axis") || lower.hasPrefix("hikvision") else { return nil }
+            return lower.hasPrefix("axis") ? .axis : .hikvision
         }
     }
 }
@@ -191,11 +190,10 @@ private final class WSVisitor: XMLSAXVisitor {
         if name == "EndpointReference", inMatch {
             current?.hasEndpointReference = true
         }
-        if name == "ProbeMatch", var record = current {
+        if name == "ProbeMatch", let record = current {
             records.append(record)
             current = nil
             inMatch = false
-            _ = record
         }
         if let last = path.last, last == name {
             path.removeLast()
@@ -203,15 +201,16 @@ private final class WSVisitor: XMLSAXVisitor {
     }
 
     func text(_ name: String, _ chars: String) {
-        guard inMatch else { return }
+        guard var record = current else { return }
         // Keyed on the path's TAIL, not just the leaf name: a SOAP document is
         // full of `<Address>` and `<MetadataVersion>` that mean something else
         // somewhere else in the header.
         switch path.suffix(2).joined(separator: "/") {
         case "EndpointReference/Scopes", "ProbeMatch/Scopes":
-            current?.scopes = current?.scopes ?? chars
+            if record.scopes == nil { record.scopes = chars }
         default:
-            break
+            return
         }
+        current = record
     }
 }

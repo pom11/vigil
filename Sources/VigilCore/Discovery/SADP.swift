@@ -191,7 +191,7 @@ extension DiscoveredDevice {
             let byHost = $0.device.host.localizedCaseInsensitiveCompare($1.device.host)
             if byHost == .orderedSame { return $0.device.source.key < $1.device.source.key }
             return byHost == .orderedAscending
-        }
+        }.map(\.device)
     }
 
     /// The host spelling `dedup` collapses on. Display keeps the operator- or
@@ -355,9 +355,24 @@ extension SADP {
 
 // MARK: - The shared UDP path
 //
-// Defined once, here, and reused by `WSDiscovery`: both are UDP on a
-// multicast group, so a second copy of the setup would be a second place to
-// get endpoint reuse wrong.
+// Defined once, here, and reused by `WSDiscovery`: both are UDP on a multicast
+// group, so a second copy of the setup would be a second place to get the
+// group-join wrong.
+//
+// ### Why a BSD socket, and not Network.framework
+//
+// Receiving multicast needs three things Network.framework does not put within
+// reach on this platform: joining a group (`IP_ADD_MEMBERSHIP`), the ability to
+// SEND to a multicast address — which `NWConnection` refuses outside a
+// connection group, and `NWConnectionGroup` needs macOS 26 while this
+// package's floor is `.macOS(.v14)` — and the SOURCE address of each individual
+// datagram, which is the actual discovery answer. So this is a plain UDP
+// socket: the surface multicast was designed against, and the surface
+// `VigilTestKit/FakeCam.swift` already uses for its raw acceptance tests.
+//
+// It is synchronous. That is acceptable here and nowhere else in vigil: this
+// code runs once, briefly, bounded by a timeout the operator typed, on behalf
+// of a command they chose to run.
 
 /// One UDP datagram that came back, and who sent it.
 struct UDPPeerReply: Sendable {
@@ -368,12 +383,11 @@ struct UDPPeerReply: Sendable {
 /// Send one fixed query to a multicast group; collect replies until the
 /// deadline.
 ///
-/// Endpoint reuse is on because SADP and WS-Discovery share a group and port:
-/// two of these may be open at once, and a bind failure that kills one probe
-/// must not kill the other.
-///
-/// `query` is internal, not public: the payload is supplied by this module's
-/// own `request()` constants and by nothing else.
+/// `query` is internal, not public: the only payloads it is ever given are this
+/// module's own `request()` literal and `WSDiscovery`'s. That is the structural
+/// half of "discovery sends no credentials" — the function that reaches a wire
+/// takes one parameter, and no credential type is reachable from it. There is
+/// nothing to audit at the call sites, because there is nothing to pass.
 final class UDPSocketChannel: @unchecked Sendable {
     private let group: String
     private let port: UInt16
@@ -385,78 +399,125 @@ final class UDPSocketChannel: @unchecked Sendable {
 
     /// The bounded, non-throwing send-and-collect.
     ///
-    /// The deadline is enforced between receives, with a small poll interval,
-    /// rather than by cancelling a suspended continuation: a continuation
-    /// resumed by a cancelled task is a crash, and the whole cost of doing it
-    /// this way is that a network with nothing on it takes one extra poll.
+    /// Every failure mode — cannot socket, cannot bind, cannot join, nothing
+    /// answers — yields an empty array. A probe that could not be sent and a
+    /// network with no cameras are the same answer to an operator, and
+    /// `discover` reports both as exit 0 with one line. Nothing here throws and
+    /// nothing here retries: a retry is how a quiet network becomes a loud one.
     func query(_ query: String, timeout: Duration) async -> [UDPPeerReply] {
-        guard let connection = Self.bind(group: group, port: port) else { return [] }
-        defer { connection.cancel() }
-        connection.start(queue: .global(qos: .userInitiated))
+        let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        guard fd >= 0 else { return [] }
+        defer { close(fd) }
 
-        connection.send(content: Data(query.utf8),
-                        to: .hostPort(host: .init(group), port: .init(rawValue: port)),
-                        completion: .contentProcessed { _ in })
+        var on: Int32 = 1
+        // Both, not either: SO_REUSEADDR alone does not let two of THIS
+        // machine's sockets share a UDP port — SO_REUSEPORT does — and SADP and
+        // WS-Discovery are bound for the same one, 3702.
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &on, socklen_t(MemoryLayout<Int32>.size))
 
-        let deadline = ContinuousClock.now + timeout
+        // Bound to the port, on every interface. Unicast answers to a probe
+        // arrive AT this port, so a socket that did not bind it would never see
+        // the replies that matter.
+        var binding = sockaddr_in()
+        binding.sin_family = sa_family_t(AF_INET)
+        binding.sin_addr = in_addr(s_addr: UInt32(0).bigEndian)
+        binding.sin_port = in_port_t(port).bigEndian
+        let bound = withUnsafePointer(to: &binding) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bound == 0 else { return [] }
+
+        // Join the group. Without this the kernel drops multicasts entirely —
+        // binding alone receives unicast and nothing else.
+        var membership = ip_mreq()
+        membership.imr_multiaddr.s_addr = inet_addr(group)
+        membership.imr_interface.s_addr = UInt32(0).bigEndian
+        setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &membership,
+                   socklen_t(MemoryLayout<ip_mreq>.size))
+
+        // Hops beyond this subnet are not this probe's business.
+        var ttl: UInt8 = 2
+        setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, socklen_t(MemoryLayout<UInt8>.size))
+
+        let flags = fcntl(fd, F_GETFL, 0)
+        guard flags >= 0 else { return [] }
+        _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+
+        var destination = sockaddr_in()
+        destination.sin_family = sa_family_t(AF_INET)
+        destination.sin_addr = in_addr(s_addr: inet_addr(group))
+        destination.sin_port = in_port_t(port).bigEndian
+        let payload = Array(query.utf8)
+        payload.withUnsafeBytes { bytes in
+            _ = withUnsafePointer(to: &destination) { pointer in
+                pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { address in
+                    sendto(fd, bytes.baseAddress, bytes.count, 0, address,
+                           socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+        }
+
         var replies: [UDPPeerReply] = []
+        var buffer = [UInt8](repeating: 0, count: 8192)
+        let deadline = ContinuousClock.now + timeout
         while ContinuousClock.now < deadline {
-            guard let reply = await Self.receive(on: connection) else { break }
-            if let reply { replies.append(reply) }
+            var waiter = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let remaining = Self.milliseconds(until: deadline)
+            // A poll interrupted by a signal returns -1. It is not retried
+            // deliberately: the loop re-checks the deadline, so a signal can
+            // only end the sweep early, never hang it.
+            guard remaining > 0, poll(&waiter, 1, Int32(remaining)) > 0 else { continue }
+
+            var source = sockaddr_in()
+            let received: Int = withUnsafeMutablePointer(to: &source) { sourcePointer in
+                sourcePointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { address in
+                    var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+                    return buffer.withUnsafeMutableBytes { slot in
+                        recvfrom(fd, slot.baseAddress, slot.count, 0, address, &length)
+                    }
+                }
+            }
+            guard received > 0 else { continue }
+            guard let peer = Self.peer(of: source) else { continue }
+            replies.append(UDPPeerReply(peer: peer,
+                                        bytes: Data(buffer[0..<min(received, buffer.count)])))
         }
         return replies
     }
 
-    /// A socket that receives multicast has to subscribe to the group, which
-    /// Network.framework does for a connection whose LOCAL endpoint is in it.
-    /// A bind failure returns nil — a quiet network, not an error.
-    private static func bind(group: String, port: UInt16, label: String) -> NWConnection? {
-        var params = NWParameters.udp
-        params.allowLocalEndpointReuse = true
-        params.requiredInterfaceType = nil
-        _ = label // named at the call site; kept for a future `NWParameters.required`
-        do {
-            return try NWConnection(from: .hostPort(host: .init(group),
-                                                   port: .init(rawValue: port)), using: params)
-        } catch {
-            return nil
+    /// The sender of one datagram, as a display string.
+    ///
+    /// Never the group address — that is the mistake to avoid here. Reporting
+    /// the group would collapse every camera on the network into one row named
+    /// after the multicast address.
+    private static func peer(of source: sockaddr_in) -> String? {
+        var address = source.sin_addr
+        var scratch = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+        let written = scratch.withUnsafeMutableBufferPointer { slot in
+            inet_ntop(AF_INET, &address, slot.baseAddress, socklen_t(INET_ADDRSTRLEN))
         }
+        guard written != nil else { return nil }
+        // Decoded to the NUL rather than `String(cString:)`, which this SDK
+        // deprecates for arrays. `inet_ntop` writes decimal digits and dots, so
+        // UTF8 decoding is exact, not a convenience.
+        let end = scratch.firstIndex(of: 0) ?? scratch.count
+        return String(decoding: scratch[0..<end].map(UInt8.init(bitPattern:)), as: UTF8.self)
     }
 
-    /// One datagram. `nil` means the socket is done (error or closed); a
-    /// datagram whose peer cannot be named is skipped, not half-recorded.
-    private static func receive(on connection: NWConnection) async -> UDPPeerReply?? {
-        await withCheckedContinuation { (continuation: CheckedContinuation<UDPPeerReply??, Never>) in
-            let poll = DispatchTime.now() + .milliseconds(50)
-            DispatchQueue.global().asyncAfter(deadline: poll) {
-                connection.receiveMessage { content, endpoint, _, error in
-                    if error != nil {
-                        // A receive error on a shared multicast socket is an
-                        // end-of-life event (interface down, group left), not
-                        // a failure an operator can act on: stop listening.
-                        continuation.resume(returning: nil)
-                        return
-                    }
-                    if let content, let peer = peerName(endpoint) {
-                        continuation.resume(returning: .some(UDPPeerReply(peer: peer, bytes: content)))
-                    } else {
-                        continuation.resume(returning: .some(nil))
-                    }
-                }
-            }
-        }
-    }
-
-    /// The peer as a display string: an IP literal where there is one, an
-    /// IPv6 literal bracketed so a port could be appended to it later.
-    static func peerName(_ endpoint: NWEndpoint?) -> String? {
-        guard case let .hostPort(host, _)? = endpoint else { return nil }
-        switch host {
-        case .name(let name, _): return name
-        case .ipv4(let address): return address.debugDescription
-        case .ipv6(let address): return "[\(address.debugDescription)]"
-        @unknown default: return nil
-        }
+    /// Whole milliseconds until `deadline`, capped at one poll interval.
+    ///
+    /// The cap is what keeps the deadline honest: without it a single `poll`
+    /// would sleep the whole timeout and a reply arriving at the halfway point
+    /// would be read, or not, on the responder's schedule.
+    private static func milliseconds(until deadline: ContinuousClock.Instant) -> Int {
+        let now = ContinuousClock.now
+        guard now < deadline else { return 0 }
+        let components = (deadline - now).components
+        let whole = components.seconds * 1_000 + components.attoseconds / 1_000_000_000_000_000
+        return Int(min(max(whole, 1), 50))
     }
 }
 
