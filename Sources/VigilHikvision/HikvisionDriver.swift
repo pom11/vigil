@@ -1,5 +1,6 @@
 import Foundation
 import VigilCore
+import VigilStream
 
 // The Hikvision ISAPI driver: it reads the three documents Task 1.5 parses and
 // answers the shared `DeviceDriver` contract. Everything device-facing goes
@@ -65,10 +66,11 @@ extension HikvisionDriverError: LocalizedError {
 ///
 /// This is the one seam a second channel path plugs into.
 /// `ISAPIChannelSource` reads the HTTP API and is installed by default.
-/// Task 1.6b discovers channels by authenticated RTSP DESCRIBE instead — for a
-/// device whose `httpPort` is nil or 0 the HTTP source can only ever answer
-/// `unreachable` — and hands the driver a source built on that probe, with no
-/// further change to the driver's callers.
+/// `RTSPChannelSource` (1.6c) discovers channels by authenticated RTSP
+/// DESCRIBE instead, which is what a device with no HTTP API leaves available —
+/// the HTTP source can only ever answer `unreachable` to it — and
+/// `HikvisionDriver.make` installs it for exactly that config, with no further
+/// change to the driver's callers.
 ///
 /// Implementations keep the two rules the contract exists for: an offline
 /// input is reported, flagged, never dropped, and a stream id comes from the
@@ -423,4 +425,62 @@ public struct HikvisionDriver: DeviceDriver {
 /// which is allowed to know both, owns the one `switch device.vendor`.
 public func makeDriver(_ device: DeviceConfig, client: DeviceHTTPClient) -> DeviceDriver {
     HikvisionDriver(device: device, client: client)
+}
+
+// MARK: - The RTSP-only branch (Task 1.6c)
+
+extension HikvisionDriver {
+    /// Whether a config says this device has no HTTP API at all.
+    ///
+    /// `httpPort == 0` is already folded into nil by `DeviceConfig`'s decoder,
+    /// so a parsed `vigil.toml` needs only the nil half; the `== 0` half is for
+    /// a config built in code, which can carry either. Both mean the same
+    /// thing to a socket: there is no port to dial.
+    ///
+    /// This is the ONE place the fact is decided, and it is where 1.9 reads it
+    /// too. The plan wanted `probe` to report `api = "rtsp-only"`, and this
+    /// predicate answers that without a field on `DeviceInfo` — a settled
+    /// five-field contract whose every addition costs each vendor driver a
+    /// rework, for a fact that is config, not something the device said.
+    static func isRTSPOnly(_ device: DeviceConfig) -> Bool {
+        device.httpPort == nil || device.httpPort == 0
+    }
+
+    /// The driver a config calls for, whichever way the device addresses.
+    ///
+    /// The RTSP-only branch installs the swept source and NO HTTP client, so
+    /// the members an RTSP sweep cannot answer — `probe()`, `snapshot(...)` —
+    /// fail in `client()` with `DeviceError.unreachable`. That is the point of
+    /// building no client rather than a client pointed at nothing: there is no
+    /// code path left that could half-answer as if the HTTP API existed.
+    static func make(_ device: DeviceConfig, secrets: any SecretStore,
+                     guard lockout: LockoutGuard, rtsp probe: RTSPProbe)
+        -> HikvisionDriver {
+        if isRTSPOnly(device) {
+            return HikvisionDriver(
+                device: device,
+                source: RTSPChannelSource(device: device, secrets: secrets,
+                                          guard: lockout, probe: probe))
+        }
+        return HikvisionDriver(
+            device: device,
+            client: DeviceHTTPClient(device: device, secrets: secrets, guard: lockout))
+    }
+}
+
+/// Build the driver for a Hikvision device, whichever way it addresses.
+///
+/// The branch-aware sibling of `makeDriver(_:client:)`, for the caller that has
+/// a config and a secret store and no idea yet whether this device has an HTTP
+/// API — which is Task 1.9's shape, and the shape a lab NVR with `http_port`
+/// left out forces. `makeDriver(_:client:)` stays for a caller that has
+/// already decided there is an HTTP API and built the client itself.
+///
+/// Returns `DeviceDriver`, never `HikvisionDriver`, for the same reason 1.6's
+/// factory does: the command that holds this value must not name a vendor.
+public func makeHikvisionDriver(_ device: DeviceConfig,
+                                secrets: any SecretStore,
+                                guard lockout: LockoutGuard = .shared,
+                                rtsp probe: RTSPProbe = RTSPProbe()) -> DeviceDriver {
+    HikvisionDriver.make(device, secrets: secrets, guard: lockout, rtsp: probe)
 }
