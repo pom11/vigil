@@ -107,8 +107,17 @@ final class AnswerSheet: RTSPSlotProbing, @unchecked Sendable {
         case .never:
             // The sheet has no answer for this slot: the sweep must not have
             // asked. Park until the test's own timeout cancels us.
-            try await Task.sleep(nanoseconds: .max)
-            throw RTSPSlotError.unsupported("unreachable")
+            //
+            // Bounded sleeps, never `Task.sleep(nanoseconds: .max)`: on the
+            // hosted runners that call returns (plausibly a deadline overflow
+            // in the clock conversion), and the only way out of a park that is
+            // supposed to be forever is the one the fake must never take —
+            // answering. A loop of small sleeps leaves exactly one exit:
+            // cancellation, which is what the deadline already won.
+            while !Task.isCancelled {
+                try await Task.sleep(nanoseconds: 50_000_000)
+            }
+            throw CancellationError()
         }
     }
 }
