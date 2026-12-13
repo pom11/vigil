@@ -150,7 +150,7 @@ public final class DeviceHTTPClient: Sendable {
             secondChallengeStale: secondChallenge?.stale ?? false,
             reAnswersUsed: 0)
         guard mayReAnswer, let reChallenge = secondChallenge else {
-            await gate.markRejected(deviceId)
+            try await gate.markRejected(deviceId)
             throw DeviceError.credentialRejected(deviceId: deviceId)
         }
         let reAnswer = answerHeader(challenge: reChallenge, target: requestTarget(url),
@@ -158,7 +158,7 @@ public final class DeviceHTTPClient: Sendable {
         let third = try await send(path: url, authorization: reAnswer)
         if third.1.statusCode == 401 {
             // The re-answer was rejected too. That budget is spent.
-            await gate.markRejected(deviceId)
+            try await gate.markRejected(deviceId)
             throw DeviceError.credentialRejected(deviceId: deviceId)
         }
         return try validated(third)

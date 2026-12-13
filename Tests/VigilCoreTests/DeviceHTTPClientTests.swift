@@ -41,7 +41,7 @@ final class DeviceHTTPClientTests: XCTestCase {
 
         let secrets = MemorySecretStore()
         try secrets.setPassword("wrong-device-secret", for: "probe-cam")
-        let gate = LockoutGuard()
+        let gate = LockoutGuard(fileURL: Self.lockoutFile("wrong-password"))
         let client = Self.client(id: "probe-cam", base: base,
                                  secrets: secrets, gate: gate)
 
@@ -87,7 +87,7 @@ final class DeviceHTTPClientTests: XCTestCase {
 
         let secrets = MemorySecretStore()
         try secrets.setPassword("wrong-device-secret", for: "probe-cam")
-        let gate = LockoutGuard()
+        let gate = LockoutGuard(fileURL: Self.lockoutFile("clear-way-back"))
         let client = Self.client(id: "probe-cam", base: base,
                                  secrets: secrets, gate: gate)
 
@@ -104,7 +104,7 @@ final class DeviceHTTPClientTests: XCTestCase {
         }
         XCTAssertEqual(cam.failedAuthCount, 1)
 
-        await gate.clear("probe-cam")
+        try await gate.clear("probe-cam")
         let (data, response) = try await client.get("/probe")
         XCTAssertEqual(response.statusCode, 200)
         XCTAssertEqual(String(data: data, encoding: .utf8), Self.probeBody)
@@ -446,6 +446,15 @@ final class DeviceHTTPClientTests: XCTestCase {
     }
 
     // MARK: - Construction helpers
+
+    /// A private lockout file per test: a guard that persists must not
+    /// write into the real `~/.../vigil/` directory from a test run, and
+    /// tests must not read each other's rejections.
+    private static func lockoutFile(_ name: String) -> URL {
+        FileManager.default.temporaryDirectory
+            .appendingPathComponent("vigil-client-tests-\(name)-\(UUID().uuidString)")
+            .appendingPathComponent("lockout.json")
+    }
 
     private static func client(id: String, base: URL, tls: Bool = false,
                                tlsPin: String? = nil,
