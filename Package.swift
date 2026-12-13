@@ -25,7 +25,7 @@ let package = Package(
             ]
         ),
         .target(name: "VigilHikvision"),
-        .target(name: "VigilAxis"),
+        .target(name: "VigilAxis", dependencies: ["VigilCore"]),
         .target(name: "VigilStream"),
         .target(name: "VigilDecode"),
         .target(name: "VigilTerm"),
@@ -40,7 +40,7 @@ let package = Package(
         ),
         .testTarget(
             name: "VigilAxisTests",
-            dependencies: ["VigilAxis"]
+            dependencies: ["VigilAxis", "VigilCore", "VigilTestKit"]
         ),
         .testTarget(
             name: "VigilCoreTests",
