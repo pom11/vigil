@@ -264,9 +264,12 @@ enum ImageSourceNames {
         for rawLine in text.split(separator: "\n", omittingEmptySubsequences: false) {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
             guard let eq = line.firstIndex(of: "=") else { continue }
-            let key = line[line.startIndex..<eq].trimmingCharacters(in: .whitespaces)
-            guard key.hasSuffix(".Name"), let dot = key.lastIndex(of: ".") else { continue }
-            let numberText = key[key.index(after: dot)..<key.index(before: key.endIndex)]
+            let key = Substring(line[line.startIndex..<eq]).trimmingCharacters(in: .whitespaces)
+            guard key.hasSuffix(".Name") else { continue }
+            // "root.ImageSource.3.Name" -> the segment before the final dot.
+            let head = key.dropLast(".Name".count)
+            guard let dot = head.lastIndex(of: ".") else { continue }
+            let numberText = head[head.index(after: dot)...]
             guard let camera = Int(numberText) else { continue }
             let value = unquote(String(line[line.index(after: eq)...])
                 .trimmingCharacters(in: .whitespaces))
