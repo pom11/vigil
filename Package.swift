@@ -51,7 +51,28 @@ let package = Package(
             name: "vigil",
             dependencies: [
                 "VigilCore",
+                // 1.9's `device probe` is the one place in the project allowed to
+                // know both vendors — the vendor-blind `DeviceDriver` contract has
+                // to be broken by SOMETHING, and 1.6/1.8 both left this target as
+                // the owner of that single switch. VigilStream too: a Hikvision
+                // device with no `http_port` is built by 1.6c's branch-aware
+                // factory, whose signature names an `RTSPProbe`.
+                "VigilHikvision",
+                "VigilAxis",
+                "VigilStream",
                 .product(name: "ArgumentParser", package: "swift-argument-parser"),
+            ]
+        ),
+        // Task 1.9: the commands run in-process — a temp VIGIL_CONFIG, a
+        // MemorySecretStore, a guard on a scratch file, a driver factory that
+        // never opens a socket. `@testable` because the command structs are
+        // internal: this is the executable's own test target, not a consumer.
+        .testTarget(
+            name: "vigilTests",
+            dependencies: [
+                "vigil",
+                "VigilCore",
+                "VigilTestKit",
             ]
         ),
         .testTarget(
