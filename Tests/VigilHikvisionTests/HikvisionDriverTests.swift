@@ -265,19 +265,18 @@ final class HikvisionDriverTests: XCTestCase {
     }
 
     /// 1.5 reports a count mismatch rather than guessing, which is right for a
-    /// parser. Here it must cost the operator nothing: the guard is that the
-    /// mismatch is not re-thrown as "no channels at all".
-    func testStatusCountMismatchDoesNotThrow() async throws {
-        // Same device, asserted at the parse seam too, so the driver's
-        // fallback is provably reacting to a real 1.5 error and not to a
-        // fixture that simply happens to parse.
-        let direct = try ISAPIParse.inputChannels(
-            try fixture("inputProxyChannels.xml"),
-            status: Data(String(dropLastStatusRecord(
-                String(decoding: try fixture("inputProxyChannelsStatus.xml"), as: UTF8.self)
-            )).utf8)
-        )
-        _ = direct   // never reached
+    /// parser and wrong for a wall grid. Proven here at the parse seam, so the
+    /// driver's fallback above is visibly a reaction to a real 1.5 error and
+    /// not to a fixture that happens to parse.
+    func testStatusCountMismatchThrowsAtTheParseSeam() throws {
+        let truncated = try dropLastStatusRecord(
+            String(decoding: try fixture("inputProxyChannelsStatus.xml"), as: UTF8.self))
+        XCTAssertThrowsError(
+            try ISAPIParse.inputChannels(try fixture("inputProxyChannels.xml"),
+                                         status: Data(truncated.utf8))
+        ) { error in
+            XCTAssertEqual(error as? ISAPIParseError, .countMismatch(expected: 4, actual: 3))
+        }
     }
 
     // MARK: - streams
@@ -346,7 +345,6 @@ final class HikvisionDriverTests: XCTestCase {
         // ...and not even the values themselves, in any other position.
         XCTAssertFalse(url.absoluteString.contains(Self.user))
         XCTAssertFalse(url.absoluteString.contains(Self.password))
-        XCTAssertFalse(url.absoluteString.contains(Self.user) || url.absoluteString.contains(Self.password))
 
         // TLS devices get rtsps, on their own port. The port comes from the
         // config, so 554 is the default and not a hard-wired constant.
