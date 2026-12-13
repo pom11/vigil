@@ -20,8 +20,13 @@
 #          VIGIL_CHECK_DIR    repo to run against (default: this repo root)
 #          VIGIL_LOG_RANGE    commit-message range passed to hygiene.sh
 #          VIGIL_SCRUB_BASE   diff base (default: origin/main)
-#          VIGIL_CONFIG       config path (default:
-#                            ~/Library/Application Support/vigil/vigil.toml)
+#          VIGIL_CONFIG       config path. When set, it is BOTH the config
+#                            the scrub step reads hosts from AND the state
+#                            directory swift test inherits. When unset,
+#                            scrub reads the default location
+#                            (~/Library/Application Support/vigil/vigil.toml)
+#                            and the test run gets a fresh mktemp sandbox
+#                            instead — never the operator's state dir.
 #          VIGIL_TEST_TRANSCRIPT  test-step seam for scripts/tests/
 #                            testcount_test.sh: count from this captured
 #                            `swift test` transcript instead of running
@@ -51,6 +56,23 @@ else
 fi
 
 ONLY=${VIGIL_CHECK_ONLY:-all}
+
+# --- config sandbox -----------------------------------------------------------
+# VIGIL_CONFIG has two roles here, deliberately kept apart:
+#   REAL_VIGIL_CONFIG — the operator's actual config (the environment value
+#     when set, else the default location). Only the scrub step reads it,
+#     read-only, to harvest local host values.
+#   VIGIL_CONFIG (exported to a fresh mktemp dir when unset) — inherited by
+#     swift test, so a test that resolves a default state path at all
+#     (LockoutGuard, VigilConfig) lands in the sandbox, never in
+#     ~/Library/Application Support/vigil/. This is the runtime half; the
+#     hygiene `bareguard` rule is the static half.
+REAL_VIGIL_CONFIG=${VIGIL_CONFIG:-$HOME/Library/Application Support/vigil/vigil.toml}
+if [ -z "${VIGIL_CONFIG:-}" ]; then
+  VIGIL_SANDBOX_DIR=$(mktemp -d)
+  export VIGIL_CONFIG="$VIGIL_SANDBOX_DIR/vigil.toml"
+fi
+
 only() { # only <step> -> 0 when the step must run
   case ",${ONLY}," in
     *,all,*|*,"$1",*) return 0 ;;
@@ -173,7 +195,10 @@ if only scrub; then
       done <<<"$("$SELF_DIR/hygiene.sh" --patterns)"
     fi
     # Local-config hosts: present -> fail, but never print the host value.
-    CFG=${VIGIL_CONFIG:-$HOME/Library/Application Support/vigil/vigil.toml}
+    # Reads REAL_VIGIL_CONFIG (the operator's config), never the sandbox
+    # VIGIL_CONFIG the test step inherits — scrubbing hosts is the one
+    # reason this script may look at the real file, and it only reads it.
+    CFG=$REAL_VIGIL_CONFIG
     if [ -f "$CFG" ]; then
       idx=0
       for h in $(grep -E '^[[:space:]]*host[[:space:]]*=' "$CFG" | sed -E 's/.*"([^"]*)".*/\1/'); do

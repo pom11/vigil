@@ -50,7 +50,15 @@ jobs:
           swift --version
 
       - name: Battery (build, test, hygiene, scrub)
-        run: bash scripts/check.sh
+        run: |
+          # Belt with scripts/check.sh: pin VIGIL_CONFIG to a throwaway dir
+          # so any default-path state resolution lands here, never a
+          # runner-shared home. check.sh treats an explicit VIGIL_CONFIG as
+          # the operator's own config for its scrub half — on a fresh
+          # runner that costs nothing, and it proves the habit holds.
+          cfgdir=$(mktemp -d)
+          export VIGIL_CONFIG="$cfgdir/vigil.toml"
+          bash scripts/check.sh
 
   hygiene:
     name: hygiene

@@ -130,6 +130,31 @@ expect_rc "logrange_only_second" 0 "$got"
 got=$(VIGIL_LOG_RANGE="origin/main..HEAD" bash "$HYGIENE" "$d" >/dev/null 2>&1; printf '%s' "$?")
 expect_rc "logrange_bogus_ref" 1 "$got"
 
+# --- bareguard rule: Tests/ may not construct the default guard ---------------
+# Assembled at runtime like every other fixture here: this tracked file must
+# never contain the full call the rule hunts, so a future widening of the
+# rule to all tracked files still cannot trip on the harness itself.
+GUARD_BARE='let gate = LockoutGuard''()'
+GUARD_OK='let gate = LockoutGuard.scrat''ch()'
+GUARD_SRC='public static let shared = LockoutGuard''()'
+
+d=$(new_repo bareguard_bad)
+mkdir -p "$d/Tests"
+add_and_commit "$d" Tests/G.swift "$GUARD_BARE"
+expect_rc "bareguard_tests_file" 1 "$(run_hygiene "$d")"
+
+d=$(new_repo bareguard_scratch_ok)
+mkdir -p "$d/Tests"
+add_and_commit "$d" Tests/G.swift "$GUARD_OK"
+expect_rc "bareguard_scratch_ok" 0 "$(run_hygiene "$d")"
+
+# Path-scoping proof: the same construction under Sources/ is legitimate
+# (that is where the shared default guard lives) and must pass.
+d=$(new_repo bareguard_sources_ok)
+mkdir -p "$d/Sources"
+add_and_commit "$d" Sources/G.swift "$GUARD_SRC"
+expect_rc "bareguard_sources_ok" 0 "$(run_hygiene "$d")"
+
 # --- check.sh scrub: forbidden string arriving in the diff ---------------------
 d=$(new_repo scrub_add)
 add_and_commit "$d" leak.txt "endpoint $ADDR_192"
