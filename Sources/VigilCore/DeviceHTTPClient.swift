@@ -1,0 +1,544 @@
+import Foundation
+import Network
+import Security
+
+/// Everything that can go wrong on a device request.
+///
+/// No case ever carries a password, a Digest response, an Authorization
+/// header or a challenge string — the only payloads are a device id, pin
+/// fingerprints (hashes of public certificates) and status codes. An
+/// `errorDescription` that quoted the wire would be a leak, so these
+/// descriptions stay static per case.
+public enum DeviceError: Error, Equatable, Sendable {
+    /// A fresh challenge rejected this device's credential, or the request
+    /// was refused earlier for that reason. Retrying is refused at the
+    /// guard, before any socket, until `LockoutGuard.clear`.
+    case credentialRejected(deviceId: String)
+    /// A Basic-only challenge arrived over plain HTTP. Basic carries the
+    /// password on the wire; this client never sends Basic credentials
+    /// over an unencrypted connection, and never sends any credential it
+    /// has not just been challenged for.
+    case basicOverPlainHTTP
+    /// The served certificate hash differs from the configured pin. Hard
+    /// error: never downgraded, never retried — a changed pin means a
+    /// possible interception, and a device never sees a credential after
+    /// it.
+    case tlsPinMismatch(expected: String, got: String)
+    /// An https device has no `tls_pin` configured. The client refuses to
+    /// trust a certificate it has never verified; `fingerprint` is the
+    /// value to put into `tls_pin` (trust, then pin — nothing is trusted
+    /// silently).
+    case tlsUnpinned(fingerprint: String)
+    /// The request exceeded its timeout budget.
+    case timeout
+    /// An HTTP status that is not a success this client returns and not a
+    /// 401 it knows how to answer.
+    case http(Int)
+    /// No usable connection (host/port unreachable, malformed URL, or the
+    /// device has no HTTP port).
+    case unreachable
+}
+
+extension DeviceError: LocalizedError {
+    public var errorDescription: String? {
+        switch self {
+        case .credentialRejected(let deviceId):
+            return "credential for device '\(deviceId)' was rejected; further requests are refused until the lockout guard is cleared"
+        case .basicOverPlainHTTP:
+            return "device offered Basic over plain HTTP; credentials are never sent that way"
+        case .tlsPinMismatch:
+            return "served certificate does not match the configured tls_pin"
+        case .tlsUnpinned:
+            return "https device has no tls_pin configured; the served fingerprint is reported, nothing is trusted"
+        case .timeout:
+            return "device request timed out"
+        case .http(let status):
+            return "device returned HTTP \(status)"
+        case .unreachable:
+            return "device is not reachable"
+        }
+    }
+}
+
+/// One device's HTTP API client: Digest-authenticated GETs, never more than
+/// one answer per challenge, with the lockout guard in front of every
+/// socket and TLS pinning (TOFU) in front of every credential.
+///
+/// Why a hand-rolled Network.framework transport instead of URLSession:
+/// measured against the loopback fakes, URLSession RE-SENT a request
+/// device-side after a 401 challenge round (two arrivals for one `send`),
+/// invisible to the caller. For a client whose one hard invariant is
+/// "a rejected credential is never re-sent, and the device's failed-login
+/// counter is precious", request-count determinism is the API: this
+/// transport opens ONE connection per request, writes exactly one
+/// request, and a request can therefore only reach a device when
+/// `send()` was called. The 1.3 round-trip tests made the same finding
+/// about URLSession from the other side and stayed raw for it.
+///
+/// The request shape is deliberate: EVERY call starts with a plain,
+/// unauthenticated request and answers the challenge that comes back.
+/// Nothing is cached across calls and no Authorization header is ever
+/// re-presented — a re-sent header is exactly the "replayed credential"
+/// class of bug that spends a camera's lockout budget, and a real device,
+/// like the strict FakeCam, may treat ANY re-presented nonce as a failed
+/// login. The cost is one extra 401 round-trip per call; the device's
+/// failed-login counter never moves for a correct password.
+///
+/// Flow (plan Task 1.4, straight-line on purpose — the audit question is
+/// "how many Authorization headers can leave?": at most two, and only via
+/// the stale branch):
+///
+///   1. guard.isRejected(id)  -> throw, NO socket opened
+///   2. TLS: pin verified during handshake, before any request byte
+///   3. plain GET             -> non-401: return / DeviceError.http
+///   4. 401 + Digest          -> one answer. 401 again without
+///      stale="true"         -> markRejected + credentialRejected.
+///                               401 again WITH stale="true" -> exactly one
+///      re-answer; a third 401 -> markRejected + credentialRejected.
+///   5. 401 + Basic-only over http -> basicOverPlainHTTP (nothing was
+///      sent, so the device is NOT marked rejected).
+public final class DeviceHTTPClient: Sendable {
+    private let device: DeviceConfig
+    private let secrets: any SecretStore
+    private let gate: LockoutGuard
+
+    /// Whole-request budget, deliberately under 6 s (plan Task 1.4:
+    /// unreachable devices are detected fast, not free).
+    static let timeoutSeconds: TimeInterval = 5.0
+
+    public init(device: DeviceConfig, secrets: any SecretStore,
+                guard gate: LockoutGuard = .shared) {
+        self.device = device
+        self.secrets = secrets
+        self.gate = gate
+    }
+
+    /// GET `path` from this device's HTTP API.
+    public func get(_ path: String) async throws -> (Data, HTTPURLResponse) {
+        let deviceId = device.id
+
+        // 1. The guard sits before the network: a rejected device never
+        // produces a socket.
+        if await gate.isRejected(deviceId) {
+            throw DeviceError.credentialRejected(deviceId: deviceId)
+        }
+
+        let url = try requestURL(path)
+
+        // 3. Plain first request. Never a cached Authorization (see the
+        // class comment).
+        let first = try await send(path: url, authorization: nil)
+        guard first.1.statusCode == 401 else { return try validated(first) }
+
+        // 4/5. One answer per fresh challenge.
+        let challenge = try digestChallenge(from: first.1)
+        let password = try password()
+        let answer = answerHeader(challenge: challenge, target: requestTarget(url),
+                                  username: device.username, password: password)
+        let second = try await send(path: url, authorization: answer)
+        guard second.1.statusCode == 401 else { return try validated(second) }
+
+        // A second 401 means the answer just sent was rejected. Only a
+        // stale="true" challenge permits a re-answer, and exactly one:
+        // a stale challenge is the server saying "my nonce expired", not
+        // "your password is wrong" (RFC 7616 §2.2). Anything else -- a
+        // fresh challenge, a malformed one, none at all -- is a rejected
+        // credential: mark the device so no later call ever re-sends it.
+        let secondHeader = second.1.value(forHTTPHeaderField: "WWW-Authenticate")
+        let secondChallenge = secondHeader.flatMap { try? DigestChallenge(header: $0) }
+        let mayReAnswer = Self.mayReAnswer(
+            secondChallengeStale: secondChallenge?.stale ?? false,
+            reAnswersUsed: 0)
+        guard mayReAnswer, let reChallenge = secondChallenge else {
+            await gate.markRejected(deviceId)
+            throw DeviceError.credentialRejected(deviceId: deviceId)
+        }
+        let reAnswer = answerHeader(challenge: reChallenge, target: requestTarget(url),
+                                    username: device.username, password: password)
+        let third = try await send(path: url, authorization: reAnswer)
+        if third.1.statusCode == 401 {
+            // The re-answer was rejected too. That budget is spent.
+            await gate.markRejected(deviceId)
+            throw DeviceError.credentialRejected(deviceId: deviceId)
+        }
+        return try validated(third)
+    }
+
+    // MARK: - Decision seams (pure, tested directly)
+
+    /// The re-answer rule, factored out so its truth table is a test case
+    /// even though a stale second-401 needs a server that expires nonces
+    /// mid-exchange: only a stale challenge may be answered again, and a
+    /// stale re-answer is never given a second one.
+    static func mayReAnswer(secondChallengeStale stale: Bool, reAnswersUsed: Int) -> Bool {
+        stale && reAnswersUsed == 0
+    }
+
+    // MARK: - Request shaping
+
+    private func password() throws -> String {
+        guard let password = try secrets.password(for: device.id), !password.isEmpty else {
+            // Not a DeviceError case in the plan: a missing secret is a
+            // config problem, not a device response. It fails before any
+            // credential could be sent, and the device is NOT marked.
+            throw DeviceError.unreachable
+        }
+        return password
+    }
+
+    private func requestURL(_ path: String) throws -> URL {
+        guard let port = device.httpPort, port > 0 else { throw DeviceError.unreachable }
+        let scheme = device.tls ? "https" : "http"
+        let normalized = path.hasPrefix("/") ? path : "/" + path
+        guard let base = URL(string: "\(scheme)://\(device.host):\(port)"),
+              let url = URL(string: normalized, relativeTo: base)?.absoluteURL,
+              url.host != nil else {
+            throw DeviceError.unreachable
+        }
+        return url
+    }
+
+    /// The exact request-target written on the request line. Digest `uri=`
+    /// is signed over THIS string, verbatim — a real device (and FakeCam)
+    /// rejects a header whose uri differs.
+    private func requestTarget(_ url: URL) -> String {
+        let path = url.path.isEmpty ? "/" : url.path
+        return url.query.map { "\(path)?\($0)" } ?? path
+    }
+
+    private func answerHeader(challenge: DigestChallenge, target: String,
+                              username: String, password: String) -> String {
+        var authorizer = DigestAuthorizer(challenge: challenge)
+        return authorizer.header(method: "GET", uri: target,
+                                 username: username, password: password)
+    }
+
+    /// Parse the 401's challenges. Answerable = a Digest challenge that
+    /// parses. Basic over plain HTTP is a policy refusal (no credential
+    /// has been sent yet, so the device is not marked rejected); any
+    /// other unanswerable 401 surfaces as http(401).
+    private func digestChallenge(from response: HTTPURLResponse) throws -> DigestChallenge {
+        let header = response.value(forHTTPHeaderField: "WWW-Authenticate")
+        if let header, let challenge = try? DigestChallenge(header: header) {
+            return challenge
+        }
+        if header?
+            .split(separator: ",")
+            .contains(where: { $0.trimmingCharacters(in: .whitespaces)
+                .hasPrefix("Basic") }) == true,
+           !device.tls {
+            throw DeviceError.basicOverPlainHTTP
+        }
+        throw DeviceError.http(401)
+    }
+
+    private func validated(_ result: (Data, HTTPURLResponse)) throws -> (Data, HTTPURLResponse) {
+        guard (200..<300).contains(result.1.statusCode) else {
+            throw DeviceError.http(result.1.statusCode)
+        }
+        return result
+    }
+
+    // MARK: - Transport: one connection, one request, exactly once
+
+    /// One request on one fresh connection. `Connection: close` on the
+    /// wire; the connection object is created here, used here, cancelled
+    /// here. Nothing retries at this layer because nothing CAN: there is
+    /// no request queue, no connection pool, no retry timer.
+    private func send(path url: URL, authorization: String?) async throws -> (Data, HTTPURLResponse) {
+        let expectedPin = device.tls ? device.tlsPin.map(TLSPin.normalized) : nil
+        let exchange = Exchange(url: url, expectedPin: expectedPin)
+
+        let params: NWParameters
+        if device.tls {
+            let tls = NWProtocolTLS.Options()
+            // The ONLY trust decision: system trust is bypassed
+            // (sec_protocol default anchors are irrelevant for cameras
+            // with private CAs); the pin is the trust.
+            sec_protocol_options_set_verify_block(
+                tls.securityProtocolOptions,
+                { _, trustRef, complete in
+                    exchange.evaluateServerTrust(trustRef, complete: { complete($0) })
+                },
+                exchange.queue)
+            params = NWParameters(tls: tls)
+        } else {
+            params = .tcp
+        }
+
+        guard let host = url.host, let port = url.port,
+              let nwPort = NWEndpoint.Port(rawValue: UInt16(port)) else {
+            throw DeviceError.unreachable
+        }
+        let connection = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: params)
+
+        return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<(Data, HTTPURLResponse), Error>) in
+            exchange.queue.async {
+                exchange.attach(cont)
+                exchange.begin(connection, url: url, target: self.requestTarget(url),
+                               authorization: authorization)
+            }
+        }
+    }
+}
+
+/// Per-request state for one connection. Every mutation happens on
+/// `queue`, so no locks are needed; `resumed` is the exactly-once gate
+/// for the single continuation. One class, one response, then cancel.
+final class Exchange: @unchecked Sendable {
+    let queue: DispatchQueue
+    private let url: URL
+    private let expectedPin: String?
+
+    private var connection: NWConnection?
+    private var timeoutItem: DispatchWorkItem?
+    private var pending: CheckedContinuation<(Data, HTTPURLResponse), Error>?
+    private var stashed: Result<(Data, HTTPURLResponse), Error>?
+    private var resumed = false
+
+    private var buffer = Data()
+    private var parsed: (status: Int, headers: [String: String], bodyStart: Int, contentLength: Int?)?
+
+    /// A TLS policy decision (pin mismatch / unpinned), remembered so the
+    /// surfaced error is the decision, never the generic handshake
+    /// failure that follows from refusing it.
+    private var pinDecision: DeviceError?
+
+    init(url: URL, expectedPin: String?) {
+        self.url = url
+        self.expectedPin = expectedPin
+        self.queue = DispatchQueue(label: "vigil.device-http")
+    }
+
+    func attach(_ cont: CheckedContinuation<(Data, HTTPURLResponse), Error>) {
+        if let stashed {
+            self.stashed = nil
+            cont.resume(with: stashed)
+        } else {
+            pending = cont
+        }
+    }
+
+    // Runs on queue.
+    func begin(_ connection: NWConnection, url: URL, target: String, authorization: String?) {
+        self.connection = connection
+        connection.stateUpdateHandler = { [weak self] state in
+            guard let self else { return }
+            self.queue.async {
+                switch state {
+                case .ready:
+                    self.writeRequest(target: target, authorization: authorization)
+                case .failed:
+                    self.failWithPinOrUnreachable()
+                case .cancelled:
+                    self.failWithPinOrUnreachable()
+                case .waiting:
+                    // Ordinary connectivity stalls surface as .waiting and
+                    // earn the full timeout budget (that is how an
+                    // unreachable black hole is detected). But a handshake
+                    // REFUSED by pin policy also parks here as a
+                    // "retryable" failure -- for this client it is
+                    // terminal: the decision was made, never retry a
+                    // refused pin.
+                    if self.pinDecision != nil {
+                        self.failWithPinOrUnreachable()
+                    }
+                default:
+                    break   // setup/preparing/ready-already-handled
+                }
+            }
+        }
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.queue.async {
+                self.finish(.failure(DeviceError.timeout))
+                self.connection?.cancel()
+            }
+        }
+        timeoutItem = item
+        queue.asyncAfter(deadline: .now() + DeviceHTTPClient.timeoutSeconds, execute: item)
+        connection.start(queue: queue)
+    }
+
+    /// sec_protocol_options_set_verify_block body. Decides ONLY on the
+    /// configured pin: no pin -> refuse and report the fingerprint (the
+    /// TOFU step); mismatch -> hard refuse; match -> proceed.
+    func evaluateServerTrust(_ trustRef: sec_trust_t, complete: @escaping (Bool) -> Void) {
+        queue.async {
+            let trust = sec_trust_copy_ref(trustRef).takeRetainedValue() as! SecTrust
+            let certs = (SecTrustCopyCertificateChain(trust) as NSArray?) as? [SecCertificate]
+            guard let leaf = certs?.first else {
+                self.pinDecision = .unreachable
+                complete(false)
+                return
+            }
+            let der = SecCertificateCopyData(leaf) as Data
+            let got = TLSPin.fingerprint(der: der)
+            guard let expected = self.expectedPin else {
+                self.pinDecision = .tlsUnpinned(fingerprint: got)
+                complete(false)
+                return
+            }
+            guard TLSPin.matches(expected: expected, got: got) else {
+                self.pinDecision = .tlsPinMismatch(expected: expected, got: got)
+                complete(false)
+                return
+            }
+            complete(true)
+        }
+    }
+
+    private func writeRequest(target: String, authorization: String?) {
+        let hostport = url.host.map { h in
+            url.port.map { p in "\(h):\(p)" } ?? h
+        } ?? "localhost"
+        var request = "GET \(target) HTTP/1.1\r\n"
+        request += "Host: \(hostport)\r\n"
+        request += "Accept: */*\r\n"
+        request += "Connection: close\r\n"
+        request += "User-Agent: vigil/0.1\r\n"
+        if let authorization {
+            request += "Authorization: \(authorization)\r\n"
+        }
+        request += "\r\n"
+        connection?.send(content: Data(request.utf8), completion: .contentProcessed { [weak self] error in
+            guard let self else { return }
+            self.queue.async {
+                if error != nil {
+                    self.failWithPinOrUnreachable()
+                } else {
+                    self.receive()
+                }
+            }
+        })
+    }
+
+    private func receive() {
+        connection?.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { [weak self] chunk, _, isComplete, error in
+            guard let self else { return }
+            self.queue.async {
+                guard !self.resumed else { return }
+                if let error {
+                    _ = error
+                    self.failWithPinOrUnreachable()
+                    return
+                }
+                if let chunk, !chunk.isEmpty {
+                    self.buffer.append(chunk)
+                }
+                if self.completeIfDone() { return }
+                if isComplete {
+                    // EOF before a full response: only meaningful if a
+                    // header had arrived without Content-Length (body
+                    // runs to close, per RFC 9112 §6.3).
+                    if let parsed = self.parsed, parsed.contentLength == nil {
+                        let body = self.buffer[parsed.bodyStart...]
+                        self.succeed(status: parsed.status, headers: parsed.headers,
+                                     body: Data(body))
+                    } else {
+                        self.finish(.failure(DeviceError.unreachable))
+                    }
+                    return
+                }
+                self.receive()
+            }
+        }
+    }
+
+    /// Parse the head as soon as it is complete; finish as soon as the
+    /// body length is satisfied. Returns true when the response is done.
+    private func completeIfDone() -> Bool {
+        if parsed == nil, let headEnd = Self.findHeadEnd(in: buffer) {
+            guard let parsedHead = Self.parseHead(buffer[..<headEnd], url: url) else {
+                finish(.failure(DeviceError.unreachable))
+                return true
+            }
+            parsed = (parsedHead.status, parsedHead.headers, headEnd + 4, parsedHead.contentLength)
+            if parsedHead.status == 204 || parsedHead.status == 304 || parsedHead.contentLength == 0 {
+                succeed(status: parsedHead.status, headers: parsedHead.headers, body: Data())
+                return true
+            }
+        }
+        if let parsed, let contentLength = parsed.contentLength {
+            let have = buffer.count - parsed.bodyStart
+            if have >= contentLength {
+                let body = buffer[parsed.bodyStart..<(parsed.bodyStart + contentLength)]
+                succeed(status: parsed.status, headers: parsed.headers, body: Data(body))
+                return true
+            }
+        }
+        return false
+    }
+
+    private func succeed(status: Int, headers: [String: String], body: Data) {
+        guard let response = HTTPURLResponse(url: url, statusCode: status,
+                                             httpVersion: "HTTP/1.1",
+                                             headerFields: headers) else {
+            finish(.failure(DeviceError.unreachable))
+            return
+        }
+        finish(.success((body, response)))
+        connection?.cancel()
+    }
+
+    private func failWithPinOrUnreachable() {
+        finish(.failure(pinDecision ?? DeviceError.unreachable))
+    }
+
+    /// Exactly-once resume, queue-serialized. Stashes if the
+    /// continuation has not attached yet (fast-failure race).
+    private func finish(_ result: Result<(Data, HTTPURLResponse), Error>) {
+        guard !resumed else { return }
+        resumed = true
+        timeoutItem?.cancel()
+        if let pending {
+            self.pending = nil
+            pending.resume(with: result)
+        } else {
+            stashed = result
+        }
+    }
+
+    // MARK: - Wire parsing
+
+    private static func findHeadEnd(in data: Data) -> Data.Index? {
+        let bytes = [UInt8](data)
+        guard bytes.count >= 4 else { return nil }
+        var i = bytes.startIndex
+        while i + 3 < bytes.endIndex {
+            if bytes[i] == 13, bytes[i + 1] == 10, bytes[i + 2] == 13, bytes[i + 3] == 10 {
+                return i
+            }
+            i += 1
+        }
+        return nil
+    }
+
+    private static func parseHead(_ head: Data, url: URL)
+        -> (status: Int, headers: [String: String], contentLength: Int?)? {
+        guard let text = String(data: head, encoding: .utf8) else { return nil }
+        let lines = text.components(separatedBy: "\r\n")
+        guard lines.count >= 2 else { return nil }
+        let statusParts = lines[0].split(separator: " ", maxSplits: 2)
+        guard statusParts.count >= 2, statusParts[0].hasPrefix("HTTP/"),
+              let status = Int(statusParts[1]) else { return nil }
+        var headers: [String: String] = [:]
+        for line in lines.dropFirst() {
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            let name = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+            let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            if name == "transfer-encoding" {
+                // Deliberately unsupported: an exception-free parse would
+                // mis-read a chunked body as garbage. A chunked response
+                // is surfacing as a malformed head (unreachable) until a
+                // real chunked device shows up; the fakes never emit one.
+                return nil
+            }
+            if headers[name] == nil {
+                headers[name] = value   // first wins, per RFC 9112 §5.2
+            }
+        }
+        let contentLength = headers["content-length"].flatMap(Int.init)
+        return (status, headers, contentLength)
+    }
+}
