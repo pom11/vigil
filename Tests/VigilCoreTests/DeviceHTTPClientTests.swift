@@ -680,8 +680,31 @@ final class RawHTTPListener: @unchecked Sendable {
     private nonisolated(unsafe) var firstReply: (Int, [String: String])?
     private nonisolated(unsafe) var _requestCount = 0
     private nonisolated(unsafe) var _sawAuthorization = false
+    private nonisolated(unsafe) var scripts: [String: [[Data]]] = [:]
     private nonisolated(unsafe) var _authorizationValues: [String] = []
     nonisolated(unsafe) var arrivals: [String] = []   // debug: first line + auth flag
+
+    /// Script the RAW wire answer for `"METHOD /path"` (the request line
+    /// minus its version — the key this listener matches arrivals on).
+    /// Each entry is one
+    /// `connection.send`, in order — framing is the script's, verbatim, so
+    /// a test can serve a half-CRLF, a chunk crossing units, or a head
+    /// with no body at all. One-shot per registration, and a scripted
+    /// connection CLOSES after the last unit (a scripted answer is a
+    /// whole answer). For wire shapes the fixed reply path cannot write.
+    func script(_ methodPath: String, _ units: [Data]) {
+        stateLock.lock()
+        scripts[methodPath, default: []].append(units)
+        stateLock.unlock()
+    }
+
+    private func takeScript(for methodPath: String) -> [Data]? {
+        stateLock.lock(); defer { stateLock.unlock() }
+        guard var queue = scripts[methodPath], !queue.isEmpty else { return nil }
+        let next = queue.removeFirst()
+        scripts[methodPath] = queue.isEmpty ? nil : queue
+        return next
+    }
 
     func reply(status: Int, headers: [String: String]) {
         stateLock.lock()
@@ -801,6 +824,14 @@ final class RawHTTPListener: @unchecked Sendable {
             }
             let head = String(data: buf[..<headEnd], encoding: .utf8) ?? ""
             self.record(head: head)
+            let firstLine = head.split(separator: "\r\n").first.map(String.init) ?? ""
+            let request = firstLine.replacingOccurrences(of: " HTTP/1.1", with: "")
+            if let units = self.takeScript(for: request) {
+                // Raw scripted wire bytes, in order, connection closed at
+                // the end: the shapes the fixed reply path cannot write.
+                self.writeScripted(units, from: 0, on: connection)
+                return
+            }
             let (status, headers) = self.currentReply()
             let body = Data("raw-ok\n".utf8)
             var out = "HTTP/1.1 \(status) \(status == 200 ? "OK" : "Unauthorized")\r\n"
@@ -840,6 +871,20 @@ final class RawHTTPListener: @unchecked Sendable {
             return first
         }
         return (replyStatus, replyHeaders)
+    }
+
+    /// Sends scripted units in order, closing the connection once the LAST
+    /// is out of our hands. Completion handlers for one connection arrive
+    /// in send order (FakeCam's proven discipline), so scripted framing
+    /// cannot be re-ordered by the transport.
+    private func writeScripted(_ units: [Data], from index: Int, on connection: NWConnection) {
+        guard index < units.count else {
+            connection.cancel()
+            return
+        }
+        connection.send(content: units[index], completion: .contentProcessed { [weak self] _ in
+            self?.writeScripted(units, from: index + 1, on: connection)
+        })
     }
 
     private static func findHeadEnd(in data: Data) -> Data.Index? {

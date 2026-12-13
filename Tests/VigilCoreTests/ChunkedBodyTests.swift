@@ -29,6 +29,11 @@ final class ChunkedBodyTests: XCTestCase {
         + String(repeating: "x", count: 22) + " tail \u{2192}\n"
     private static let payload: [UInt8] = Array(payloadText.utf8)
 
+    /// The same bytes, exposed for the cap suite's MiB-scale filler — so
+    /// "the bytes the fake framed" and "the bytes the test re-derives"
+    /// come from ONE definition and cannot drift.
+    static var payloadForCap: [UInt8] { payload }
+
     /// The boundaries: 5, 4, 7, 26, 2, 2, 2 bytes (sum 48).
     private static let ranges: [Range<Int>] = [
         0..<5, 5..<9, 9..<16, 16..<42, 42..<44, 44..<46, 46..<48,
