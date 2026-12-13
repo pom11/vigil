@@ -1,0 +1,11 @@
+{
+  "BasicDeviceInfo": {
+    "DeviceName": "Vigil Test Cam",
+    "ProdType": "Network Camera",
+    "ProdShortName": "Vigil TestCam T200",
+    "ProdNbr": "0000-001T",
+    "SerialNumber": "TESTAXIS000001",
+    "Version": "1.20.0",
+    "BuildDate": "2026-01-01T00:00:00Z"
+  }
+}

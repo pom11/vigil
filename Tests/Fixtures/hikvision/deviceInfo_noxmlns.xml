@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<DeviceInfo version="1.0">
+<deviceName>VIGIL-SYNTH-CAM</deviceName>
+<deviceType>networkCamera</deviceType>
+<model>DS-SYNTH0000-T</model>
+<serialNumber>SYNTHCAM00000A1B</serialNumber>
+<macAddress>00:11:22:33:44:55</macAddress>
+<firmwareVersion>V9.5.99-synthetic-build00000000</firmwareVersion>
+<firmwareReleasedDate>build 20010101</firmwareReleasedDate>
+<encoderVersion>V1.0.0-synthetic</encoderVersion>
+<webVersion>5.0.0</webVersion>
+<deviceID>0</deviceID>
+<telecontrolID>88</telecontrolID>
+<hardDiskNum>0</hardDiskNum>
+<alarmInNum>0</alarmInNum>
+<alarmOutNum>0</alarmOutNum>
+<ISP>synthetic</ISP>
+</DeviceInfo>
