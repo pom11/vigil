@@ -51,6 +51,17 @@ public enum DeviceError: Error, Equatable, Sendable {
     /// Distinct from `.bodyTruncated` because "wait and retry" is the
     /// wrong advice for a device that frames its answers wrongly.
     case bodyMalformed
+    /// The device sent more body than this client will hold — the fixed
+    /// `DeviceHTTPClient.maxBodyBytes` budget, met or crossed by EITHER
+    /// framing: a `Content-Length` that promises or delivers more, or a
+    /// chunked stream whose decoded bytes reach the limit (checked the
+    /// moment the count is met, never deferred to the terminator).
+    /// Deliberately NOT `.bodyTruncated` ("more data might finish it" —
+    /// it may, and it still will not be held) and not `.bodyMalformed`
+    /// (the framing may be perfectly conformant): the fault is SIZE, and
+    /// the honest advice is to look at what endpoint was asked, not at
+    /// the network.
+    case bodyTooLarge
     /// No usable connection (host/port unreachable, malformed URL, or the
     /// device has no HTTP port).
     case unreachable
@@ -77,6 +88,8 @@ extension DeviceError: LocalizedError {
             return "device's chunked response ended before its final chunk; no part of the body is returned"
         case .bodyMalformed:
             return "device's chunked response violates the chunk framing (RFC 9112 7.1); no part of the body is returned"
+        case .bodyTooLarge:
+            return "device's response reached the \(DeviceHTTPClient.maxBodyBytes)-byte body budget; no part of the body is returned"
         case .unreachable:
             return "device is not reachable"
         }
@@ -128,6 +141,15 @@ public final class DeviceHTTPClient: Sendable {
     /// Whole-request budget, deliberately under 6 s (plan Task 1.4:
     /// unreachable devices are detected fast, not free).
     static let timeoutSeconds: TimeInterval = 5.0
+
+    /// The body a device may get this process to HOLD: 8 MiB, met or
+    /// crossed in DECODED bytes. A VAPIX/ISAPI JSON answer is a few KB
+    /// even for a large channel list; anything past megabytes on a
+    /// control-plane GET is either the wrong endpoint or a wrong device,
+    /// and a bounded failure beats an OOM on a phone. Not configurable:
+    /// a knob is an invitation to raise it, and the whole point is that
+    /// no per-device config can be talked into unbounded memory.
+    static let maxBodyBytes = 8 * 1024 * 1024
 
     public init(device: DeviceConfig, secrets: any SecretStore,
                 guard gate: LockoutGuard = .shared) {
@@ -459,6 +481,12 @@ final class Exchange: @unchecked Sendable {
     private var parsed: (status: Int, headers: [String: String], bodyStart: Int,
                          contentLength: Int?, chunked: Bool)?
 
+    /// The live chunked decode, advanced per receive from its own carried
+    /// position (see `ChunkedBody.Cursor`). Owned by THIS Exchange, one
+    /// response — the fresh-Exchange-per-request rule above is also what
+    /// makes a fresh cursor per request a type-level fact, not a discipline.
+    private var chunkCursor = ChunkedBody.Cursor()
+
     /// A TLS policy decision (pin mismatch / unpinned), remembered so the
     /// surfaced error is the decision, never the generic handshake
     /// failure that follows from refusing it.
@@ -468,6 +496,21 @@ final class Exchange: @unchecked Sendable {
         self.url = url
         self.expectedPin = expectedPin
         self.queue = DispatchQueue(label: "vigil.device-http")
+    }
+
+    /// The per-Exchange body budget. One line from the client's constant
+    /// in production; a settable internal (not a computed read) so a test
+    /// can give an Exchange its own budget via the seam below.
+    private(set) var bodyBudget = DeviceHTTPClient.maxBodyBytes
+
+    /// Test seam: a SMALL budget only, never a large one. The wire tests
+    /// that prove the cap's boundary need no 8 MiB fixture because of it.
+    /// A budget at or above the production constant is not a cap test —
+    /// it is a disabled guard waiting to rot — so it refuses.
+    func testingBodyBudget(_ bytes: Int) {
+        precondition(bytes > 0 && bytes < DeviceHTTPClient.maxBodyBytes,
+                     "testingBodyBudget is for small budgets only")
+        bodyBudget = bytes
     }
 
     func attach(_ cont: CheckedContinuation<(Data, HTTPURLResponse), Error>) {
@@ -590,29 +633,36 @@ final class Exchange: @unchecked Sendable {
                 if isComplete {
                     // EOF before a full response.
                     if let parsed = self.parsed, parsed.chunked {
-                        // One last verdict with every byte that arrived. A
-                        // stream whose terminator rode in this same batch is
-                        // a legitimate success; one that ran out is a
+                        // One last advance with every byte that arrived. A
+                        // stream whose terminator rode in this same batch
+                        // is a legitimate success; one that ran out is a
                         // TRUNCATED body and never the short one we hold —
                         // handing back partial VAPIX JSON is how a caller
                         // ends up acting on a device state that was never
                         // reported whole.
-                        switch ChunkedBody.decode([UInt8](self.buffer[parsed.bodyStart...])) {
+                        switch self.chunkCursor.advance(Array(self.buffer[parsed.bodyStart...]),
+                                                       maxBodyBytes: self.bodyBudget) {
                         case .complete(let body):
                             self.succeed(status: parsed.status, headers: parsed.headers,
                                          body: body)
-                        case .incomplete:
+                        case .exceedsCap:
+                            self.finish(.failure(DeviceError.bodyTooLarge))
+                        case .reading, .malformed:
                             self.finish(.failure(DeviceError.bodyTruncated))
-                        case .malformed:
-                            self.finish(.failure(DeviceError.bodyMalformed))
                         }
                     } else if let parsed = self.parsed, parsed.contentLength == nil {
                         // Only meaningful if a header had arrived without
                         // Content-Length (body runs to close, per
-                        // RFC 9112 §6.3).
+                        // RFC 9112 §6.3). Bounded too — "runs to close" is
+                        // exactly the framing with no promised size, so the
+                        // budget is the only limit it has ever had.
                         let body = self.buffer[parsed.bodyStart...]
-                        self.succeed(status: parsed.status, headers: parsed.headers,
-                                     body: Data(body))
+                        if body.count >= self.bodyBudget {
+                            self.finish(.failure(DeviceError.bodyTooLarge))
+                        } else {
+                            self.succeed(status: parsed.status, headers: parsed.headers,
+                                         body: Data(body))
+                        }
                     } else {
                         self.finish(.failure(DeviceError.unreachable))
                     }
@@ -647,28 +697,59 @@ final class Exchange: @unchecked Sendable {
         }
         guard let parsed else { return false }
 
+        // The body-budget check for a LENGTH-framed body. The cursor has
+        // its own for the chunked path below (decoded bytes, not framed).
+        let have = buffer.count - parsed.bodyStart
+
         if parsed.chunked {
             // Chunk framing decides on its own verdict and a
             // `Content-Length` is IGNORED here (RFC 9112 6.1: a sender that
             // ships both means the transfer-coding, and a length-satisfied
             // read would cut the body at the wrong byte and call it done).
-            switch ChunkedBody.decode([UInt8](buffer[parsed.bodyStart...])) {
+            // The cursor consumes each byte once, from its own carried
+            // position; the budget is its decision too — met is exceeded,
+            // checked mid-chunk, never deferred to the terminator.
+            switch chunkCursor.advance(Array(buffer[parsed.bodyStart...]),
+                                       maxBodyBytes: self.bodyBudget) {
             case .complete(let body):
                 succeed(status: parsed.status, headers: parsed.headers, body: body)
+                return true
+            case .exceedsCap:
+                // Size is decided before framing: a stream that met the
+                // budget fails here even if it would have framed wrongly,
+                // or never terminated, next.
+                finish(.failure(DeviceError.bodyTooLarge))
                 return true
             case .malformed:
                 // More bytes cannot fix framing that is already wrong:
                 // refuse now rather than spend the timeout budget.
                 finish(.failure(DeviceError.bodyMalformed))
                 return true
-            case .incomplete:
+            case .reading:
                 break   // a valid prefix: keep receiving
             }
             return false
         }
 
+        if have >= bodyBudget {
+            // A body that has DELIVERED the budget is too large whatever
+            // the header promised. Checked BEFORE the promise, below, so
+            // "delivered more than the limit" can never be talked into
+            // looking like a truncation.
+            finish(.failure(DeviceError.bodyTooLarge))
+            return true
+        }
+
         if let contentLength = parsed.contentLength {
-            let have = buffer.count - parsed.bodyStart
+            if contentLength >= bodyBudget {
+                // A length that PROMISES the budget or more is refused
+                // unread — the promise alone is the decision. A device
+                // streaming 8 MiB to a control-plane GET has already told
+                // us all we are entitled to act on; waiting to confirm it
+                // byte by byte spends memory to prove a stated fact.
+                finish(.failure(DeviceError.bodyTooLarge))
+                return true
+            }
             if have >= contentLength {
                 let body = buffer[parsed.bodyStart..<(parsed.bodyStart + contentLength)]
                 succeed(status: parsed.status, headers: parsed.headers, body: Data(body))
