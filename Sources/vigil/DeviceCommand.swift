@@ -776,7 +776,7 @@ struct DeviceProbe: Sendable {
                 info = try await driver.probe()
             } catch {
                 let mapped = CommandError.from(error, deviceId: id)
-                // Three different failures, three different responses, and the
+                // Which failures stop the probe and which do not — the
                 // distinction is the whole point:
                 //
                 //   * refused credential — exit 4, immediately. A probe that
@@ -786,17 +786,20 @@ struct DeviceProbe: Sendable {
                 //     would time out on the same socket, five seconds later,
                 //     with the same diagnosis: a probe that takes twice as long
                 //     to say the same thing is worse, not more thorough.
-                //   * a document that is missing or unparseable — a warning,
-                //     and carry on. 1.6's rule, honoured at the command: a
-                //     device with no identity document still has channels, and
-                //     listing them is the useful answer.
+                //   * a certificate that is not yet pinned, a config we cannot
+                //     dial — exit 5 / 2, immediately, for the same reason as
+                //     the timeout: every later request meets the identical
+                //     wall, so continuing prints the same sentence twice and
+                //     buries the one action that fixes it.
+                //   * a document that is missing or unparseable — the ONLY
+                //     category that continues, and 1.6's rule honoured at the
+                //     command: a device with no identity document still has
+                //     channels, and listing them is the useful answer.
                 switch error as? DeviceError {
-                case .timeout, .unreachable:
-                    throw mapped
-                default:
-                    if mapped.exit == .authRejected { throw mapped }
-
+                case .http, .bodyMalformed, .bodyTruncated:
                     deps.output.error("device '\(id)': no identity: \(mapped.message)")
+                default:
+                    throw mapped
                 }
             }
         }
