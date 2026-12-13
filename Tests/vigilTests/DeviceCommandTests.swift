@@ -299,6 +299,7 @@ final class DeviceCommandTests: XCTestCase {
             (.http(404), .network),
             (.bodyTruncated, .network),
             (.bodyMalformed, .network),
+            (.bodyTooLarge, .network),
             (.tlsPinMismatch(expected: "aa", got: "bb"), .tlsPin),
             (.tlsUnpinned(fingerprint: "cc"), .tlsPin),
             (.basicOverPlainHTTP, .usage),
@@ -403,6 +404,22 @@ final class DeviceCommandTests: XCTestCase {
         XCTAssertEqual(mismatch.exit, .tlsPin)
         XCTAssertTrue(mismatch.message.contains("pinned: aa"))
         XCTAssertTrue(mismatch.message.contains("served:  bb"))
+    }
+
+    /// The size cap is a body case, not a new code: the device answered and
+    /// the answer is unusable is the network family, exactly as for a body
+    /// that ran out or framed wrongly. What the case adds over its two
+    /// siblings is the fix in the message — the 8 MiB budget was reached, so
+    /// the operator looks at what endpoint was asked, not at the cable.
+    func testBodyTooLargeSharesTheBodyCodeAndNamesTheBudget() throws {
+        let mapped = CommandError.from(DeviceError.bodyTooLarge, deviceId: "nvr-1")
+        XCTAssertEqual(mapped.exit, .network)
+        XCTAssertEqual(mapped.exit, CommandError.from(DeviceError.bodyTruncated, deviceId: "nvr-1").exit,
+                       "bodyTooLarge exits where the other body cases exit — no new code")
+        XCTAssertEqual(mapped.exit, CommandError.from(DeviceError.bodyMalformed, deviceId: "nvr-1").exit,
+                       "bodyTooLarge exits where the other body cases exit — no new code")
+        XCTAssertTrue(mapped.message.contains("8 MiB"), "the message names the budget: \(mapped.message)")
+        XCTAssertTrue(mapped.message.contains("nvr-1"), "the message names the device: \(mapped.message)")
     }
 
     /// 2 — usage and config, including the two the card's nits name.

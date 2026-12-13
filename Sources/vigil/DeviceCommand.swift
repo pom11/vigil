@@ -155,6 +155,9 @@ extension CommandError {
         case .bodyMalformed:
             return CommandError(.network,
                                 "\(deviceId.map { "device '\($0)' " } ?? "the device ")framed a chunked response wrongly; nothing of that answer is used")
+        case .bodyTooLarge:
+            return CommandError(.network,
+                                "\(deviceId.map { "device '\($0)' " } ?? "the device ")sent a body over the 8 MiB budget vigil holds; nothing of that answer is used")
         }
     }
 
