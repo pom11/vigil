@@ -27,9 +27,19 @@ let package = Package(
         // The driver implements VigilCore.DeviceDriver and reads VigilCore's
         // DeviceConfig + DeviceHTTPClient, so the dependency is load-bearing.
         // It stays one-directional: VigilCore never names a vendor.
-        .target(name: "VigilHikvision", dependencies: ["VigilCore"]),
+        .target(name: "VigilHikvision", dependencies: ["VigilCore", "VigilStream"]),
         .target(name: "VigilAxis", dependencies: ["VigilCore"]),
-        .target(name: "VigilStream"),
+        // Task 1.6b: the first target to link IPCamKit. Until this line the
+        // manifest's dependency was declared and unused, which SwiftPM
+        // reported on every build ("dependency 'ipcamkit' is not used by any
+        // target") — that notice is this target's job description.
+        .target(
+            name: "VigilStream",
+            dependencies: [
+                "VigilCore",
+                .product(name: "IPCamKit", package: "IPCamKit"),
+            ]
+        ),
         .target(name: "VigilDecode"),
         .target(name: "VigilTerm"),
         .target(name: "VigilTUI"),
@@ -54,7 +64,11 @@ let package = Package(
         ),
         .testTarget(
             name: "VigilHikvisionTests",
-            dependencies: ["VigilHikvision", "VigilCore", "VigilTestKit"]
+            dependencies: ["VigilHikvision", "VigilStream", "VigilCore", "VigilTestKit"]
+        ),
+        .testTarget(
+            name: "VigilStreamTests",
+            dependencies: ["VigilStream", "VigilCore", "VigilTestKit"]
         ),
         .testTarget(
             name: "VigilTestKitTests",
