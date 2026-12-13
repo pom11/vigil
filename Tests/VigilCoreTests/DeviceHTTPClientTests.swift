@@ -163,7 +163,7 @@ final class DeviceHTTPClientTests: XCTestCase {
         let secrets = MemorySecretStore()
         try secrets.setPassword("right-device-secret", for: "probe-cam")
         let client = Self.client(id: "probe-cam", base: base,
-                                 secrets: secrets, gate: LockoutGuard())
+                                 secrets: secrets, gate: LockoutGuard.scratch())
 
         let first = try await client.get("/probe")
         XCTAssertEqual(first.1.statusCode, 200)
@@ -207,7 +207,7 @@ final class DeviceHTTPClientTests: XCTestCase {
 
         let secrets = MemorySecretStore()
         try secrets.setPassword("probe-secret", for: "basic-cam")
-        let gate = LockoutGuard()
+        let gate = LockoutGuard.scratch()
         let client = Self.client(id: "basic-cam", host: "127.0.0.1", port: port,
                                  tls: false, secrets: secrets, gate: gate)
 
@@ -241,7 +241,7 @@ final class DeviceHTTPClientTests: XCTestCase {
 
         let secrets = MemorySecretStore()
         try secrets.setPassword("probe-secret", for: "alg-cam")
-        let gate = LockoutGuard()
+        let gate = LockoutGuard.scratch()
         let client = Self.client(id: "alg-cam", host: "127.0.0.1", port: port,
                                  tls: false, secrets: secrets, gate: gate)
 
@@ -273,7 +273,7 @@ final class DeviceHTTPClientTests: XCTestCase {
 
         let secrets = MemorySecretStore()
         try secrets.setPassword("probe-secret", for: "qop-cam")
-        let gate = LockoutGuard()
+        let gate = LockoutGuard.scratch()
         let client = Self.client(id: "qop-cam", host: "127.0.0.1", port: port,
                                  tls: false, secrets: secrets, gate: gate)
 
@@ -308,7 +308,7 @@ final class DeviceHTTPClientTests: XCTestCase {
         let secrets = MemorySecretStore()
         try secrets.setPassword("probe-secret", for: "multi-cam")
         let client = Self.client(id: "multi-cam", host: "127.0.0.1", port: port,
-                                 tls: false, secrets: secrets, gate: LockoutGuard())
+                                 tls: false, secrets: secrets, gate: LockoutGuard.scratch())
 
         // The reply is a fixed 401 for every request, so the exchange ends
         // in credentialRejected once the (unverifiable) answer is refused.
@@ -336,7 +336,7 @@ final class DeviceHTTPClientTests: XCTestCase {
             let secrets = MemorySecretStore()
             try secrets.setPassword("probe-secret", for: "strong-cam")
             let client = Self.client(id: "strong-cam", host: "127.0.0.1", port: port,
-                                     tls: false, secrets: secrets, gate: LockoutGuard())
+                                     tls: false, secrets: secrets, gate: LockoutGuard.scratch())
             _ = try? await client.get("/probe")   // fixed 401 reply; ends rejected
             let sent = raw.authorizationValues
             XCTAssertEqual(sent.count, 1, "order \(order)")
@@ -372,7 +372,7 @@ final class DeviceHTTPClientTests: XCTestCase {
         let secrets = MemorySecretStore()
         try secrets.setPassword("probe-secret", for: "hole-cam")
         let client = Self.client(id: "hole-cam", host: "192.0.2.1", port: 9,
-                                 tls: false, secrets: secrets, gate: LockoutGuard())
+                                 tls: false, secrets: secrets, gate: LockoutGuard.scratch())
 
         let start = ContinuousClock.now
         do {
@@ -401,7 +401,7 @@ final class DeviceHTTPClientTests: XCTestCase {
 
         let client = Self.client(id: "tls-cam", host: "127.0.0.1", port: port,
                                  tls: true, tlsPin: nil,
-                                 secrets: fx.secrets, gate: LockoutGuard())
+                                 secrets: fx.secrets, gate: LockoutGuard.scratch())
 
         do {
             _ = try await client.get("/probe")
@@ -420,7 +420,7 @@ final class DeviceHTTPClientTests: XCTestCase {
         // configures, and the next connection is verified against it.
         let pinned = Self.client(id: "tls-cam", host: "127.0.0.1", port: port,
                                  tls: true, tlsPin: fx.fingerprint,
-                                 secrets: fx.secrets, gate: LockoutGuard())
+                                 secrets: fx.secrets, gate: LockoutGuard.scratch())
         let (data, response) = try await pinned.get("/probe")
         XCTAssertEqual(response.statusCode, 200)
         XCTAssertEqual(String(data: data, encoding: .utf8), "raw-ok\n")
@@ -440,7 +440,7 @@ final class DeviceHTTPClientTests: XCTestCase {
         let other = try SelfSigned.make()
         let wrongPin = TLSPin.fingerprint(der: other.der)
 
-        let gate = LockoutGuard()
+        let gate = LockoutGuard.scratch()
         let client = Self.client(id: "tls-cam", host: "127.0.0.1", port: port,
                                  tls: true, tlsPin: wrongPin,
                                  secrets: fx.secrets, gate: gate)

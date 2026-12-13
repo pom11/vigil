@@ -72,7 +72,7 @@ final class HikvisionDriverTests: XCTestCase {
         return DeviceHTTPClient(
             device: deviceConfig(id: id, base: base, tls: tls, tlsPin: tlsPin),
             secrets: secrets,
-            guard: LockoutGuard()          // per-test: never the process-wide one
+            guard: LockoutGuard.scratch()  // fresh temp dir: never process-wide, never the real state file
         )
     }
 

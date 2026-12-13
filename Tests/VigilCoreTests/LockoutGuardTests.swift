@@ -54,10 +54,15 @@ private enum ProofChild {
         let device = DeviceConfig(id: "probe-cam", vendor: .hikvision,
                                   host: "127.0.0.1", httpPort: Int(port),
                                   username: s("vig", "il-probe"))
-        // NO fileURL: the default resolution — lockout.json beside
-        // VIGIL_CONFIG — is exactly what the cross-process claim is about.
+        // The two-process proof is about the DEFAULT path — lockout.json
+        // beside VIGIL_CONFIG — so it passes `defaultFileURL` (exactly what
+        // an omitted fileURL resolves to) rather than a per-test scratch
+        // file. This is still a default-path construction, so hygiene.sh
+        // requires it to be spelled explicitly: the child's environment
+        // dict pins VIGIL_CONFIG to the parent's temp dir, which is what
+        // keeps "the default" off the operator's state.
         let client = DeviceHTTPClient(device: device, secrets: secrets,
-                                      guard: LockoutGuard())
+                                      guard: LockoutGuard(fileURL: LockoutGuard.defaultFileURL))
 
         var outcome = "?"
         do {

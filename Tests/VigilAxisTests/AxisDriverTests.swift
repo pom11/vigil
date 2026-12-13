@@ -72,7 +72,7 @@ final class AxisDriverTests: XCTestCase {
                                  httpPort: base.port ?? 80, rtspPort: rtspPort,
                                  tls: tls, username: Self.user),
             secrets: secrets,
-            guard: LockoutGuard()          // per-test: never the process-wide one
+            guard: LockoutGuard.scratch()  // fresh temp dir: never process-wide, never the real state file
         )
     }
 
