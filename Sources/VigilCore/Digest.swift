@@ -112,15 +112,21 @@ public struct DigestChallenge: Sendable {
             if i < scalars.count, scalars[i] == "\"" || scalars[i] == "'" {
                 let quote = scalars[i]
                 i += 1
-                var chars: [UniChar] = []   // scalar U+0000..<U+D800 or U+E000..<U+10000
+                // Build the value as scalars, never as UTF-16 units: a
+                // scalar above U+FFFF is legal in a quoted-string, and
+                // casting it to UniChar (UInt16) is a fixed-width
+                // overflow -- a fatal trap, not a thrown error. A device
+                // that put one exotic character in realm= or nonce=
+                // would otherwise kill the whole process.
+                var valueScalars: [Unicode.Scalar] = []
                 while i < scalars.count, scalars[i] != quote {
                     if scalars[i] == "\\", i + 1 < scalars.count { i += 1 }
-                    chars.append(UniChar(scalars[i].value))
+                    valueScalars.append(scalars[i])
                     i += 1
                 }
                 guard i < scalars.count else { throw DigestError.malformedChallenge }
                 i += 1 // past closing quote
-                value = String(utf16CodeUnits: chars, count: chars.count)
+                value = String(String.UnicodeScalarView(valueScalars))
             } else {
                 let valueStart = i
                 while i < scalars.count, scalars[i] != "," { i += 1 }

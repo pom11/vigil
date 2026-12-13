@@ -243,6 +243,31 @@ final class DigestTests: XCTestCase {
         XCTAssertTrue(header.contains("response=\"3042aef13752cb1d63f6787a080ffdfc\""), header)
     }
 
+    /// Non-BMP scalars in a quoted value must parse without trapping --
+    /// the old `UniChar(scalars[i].value)` cast is a fatal fixed-width
+    /// overflow above U+FFFF, killing the process on hostile realm/nonce
+    /// content -- and must digest over their raw UTF-8 exactly as an
+    /// independent implementation does. Expected value: published-stdlib
+    /// hashlib run (3.4.1 six-field order, SHA-256) over realm
+    /// "cam\u{00E9}ra\u{1F600}", nonce "n\u{00F6}n1\u{10437}end", cnonce
+    /// "cn\u{1F600}x", nc 00000001, Mufasa / "Circle of Life", GET
+    /// /dir/index.html -- NOT produced by this codebase.
+    func testNonBMPScalarsInQuotedValuesParseAndDigest() throws {
+        let realm = "cam\u{00E9}ra\u{1F600}"
+        let nonce = "n\u{00F6}n1\u{10437}end"
+        let cnonce = "cn\u{1F600}x"
+        let challenge = try DigestChallenge(header:
+            "Digest realm=\"\(realm)\", nonce=\"\(nonce)\", qop=\"auth\", algorithm=SHA-256")
+        XCTAssertEqual(challenge.realm, realm)
+        XCTAssertEqual(challenge.nonce, nonce)
+        var authorizer = DigestAuthorizer(challenge: challenge)
+        let header = authorizer.header(method: "GET", uri: "/dir/index.html",
+                                       username: "Mufasa", password: "Circle of Life",
+                                       cnonce: cnonce)
+        XCTAssertTrue(header.contains(
+            "response=\"bed671cc5cd71d995f27c2ee2faff339ed972e83d2d1f36e139e232c808923cd\""), header)
+    }
+
     // MARK: - nc tracking
 
     func testNcIncrements() throws {
