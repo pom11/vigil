@@ -770,18 +770,34 @@ struct DeviceProbe: Sendable {
         // Identity: only a device with an HTTP API has a document to answer
         // from. An RTSP-only gap is absent information, never a guess.
         var info: DeviceInfo?
-        var infoFailed = false
+
         if !rtspOnly {
             do {
                 info = try await driver.probe()
             } catch {
                 let mapped = CommandError.from(error, deviceId: id)
-                // A refusal to authenticate is the one thing this command must
-                // not report as a partial success: the probe then looks healthy
-                // while the device is locking its accounts.
-                if mapped.exit == .authRejected { throw mapped }
-                infoFailed = true
-                deps.output.error("device '\(id)': no identity: \(mapped.message)")
+                // Three different failures, three different responses, and the
+                // distinction is the whole point:
+                //
+                //   * refused credential — exit 4, immediately. A probe that
+                //     printed a partial answer would look healthy while the
+                //     device was locking its accounts.
+                //   * no connection at all — exit 3, immediately. `channels()`
+                //     would time out on the same socket, five seconds later,
+                //     with the same diagnosis: a probe that takes twice as long
+                //     to say the same thing is worse, not more thorough.
+                //   * a document that is missing or unparseable — a warning,
+                //     and carry on. 1.6's rule, honoured at the command: a
+                //     device with no identity document still has channels, and
+                //     listing them is the useful answer.
+                switch error as? DeviceError {
+                case .timeout, .unreachable:
+                    throw mapped
+                default:
+                    if mapped.exit == .authRejected { throw mapped }
+
+                    deps.output.error("device '\(id)': no identity: \(mapped.message)")
+                }
             }
         }
 
@@ -826,7 +842,6 @@ struct DeviceProbe: Sendable {
             device: .init(device),
             info: info.map(ProbePayload.Info.init),
             channels: rows,
-            problems: infoFailed ? 1 : nil
         )
         deps.output.emit(text: Self.textReport(device: device, info: info, rows: rows,
                                                rtspOnly: rtspOnly),
@@ -848,11 +863,20 @@ struct DeviceProbe: Sendable {
     /// member is non-throwing by contract (1.6) while the command's is not.
     func guardedRTSPURL(_ url: URL, device: DeviceConfig, channel: Int) throws -> String {
         let host = url.host ?? ""
-        guard !host.isEmpty, host != "vigil.invalid", url.scheme == "rtsp" || url.scheme == "rtsps" else {
+        let escapedHost = url.host(percentEncoded: true) ?? ""
+        let playableScheme = url.scheme == "rtsp" || url.scheme == "rtsps"
+        // A host carrying a percent-escape is not a host: it is what comes back
+        // when `URLComponents` is handed something it cannot treat as an
+        // authority and escapes the colons instead. It looks like a URL, and no
+        // RTSP player will open it.
+        let escaped = escapedHost.contains("%")
+        guard !host.isEmpty, !escaped, host != "vigil.invalid", playableScheme else {
             throw CommandError(.usage,
                                "device '\(device.id)' channel \(channel): vigil could not name the RTSP address for this stream "
-                               + "(host '\(device.host)' as configured). Fix the `host` in \(device.tls ? "`vigil.toml` — an IPv6 host must be written in brackets" : "`vigil.toml`"); "
-                               + "nothing was dialled")
+                               + "(host '\(device.host)' as configured). "
+                               + "Write the `host` in `vigil.toml` as a hostname, an IPv4 address, or an IPv6 literal in brackets"
+                               + (device.host.contains(":") ? " — `[\(device.host)]`" : "")
+                               + "; nothing was dialled")
         }
         return url.absoluteString
     }
@@ -1046,6 +1070,23 @@ struct ProbePayload: Encodable, Sendable {
             case tlsPinned = "tls_pinned"
         }
 
+        /// Stable keys: a device with no HTTP API emits `"http_port": null`, not
+        /// an absent key — the same rule as `ProbePayload.info`, for the same
+        /// reason. `0` is never written: the plan's 1.6c gate is that "no HTTP
+        /// API" is an absent-or-null port, and 1.1 encodes absent as absent.
+        func encode(to encoder: any Encoder) throws {
+            var container = encoder.container(keyedBy: CodingKeys.self)
+            try container.encode(id, forKey: .id)
+            try container.encode(vendor, forKey: .vendor)
+            try container.encode(host, forKey: .host)
+            try container.encodeIfPresent(httpPort, forKey: .httpPort)
+            if httpPort == nil { try container.encodeNil(forKey: .httpPort) }
+            try container.encode(rtspPort, forKey: .rtspPort)
+            try container.encode(tls, forKey: .tls)
+            try container.encode(tlsPinned, forKey: .tlsPinned)
+            try container.encode(api, forKey: .api)
+        }
+
         init(_ device: DeviceConfig) {
             id = device.id
             vendor = device.vendor.rawValue
@@ -1065,10 +1106,32 @@ struct ProbePayload: Encodable, Sendable {
     var channels: [Channel]
     /// Set when the identity read failed, so a caller does not read a null
     /// `info` as "the device says nothing" when it means "we could not ask".
-    var problems: Int?
 
     private enum CodingKeys: String, CodingKey {
-        case device, info, channels, problems
+        case device, info, channels
+    }
+
+    /// Stable keys, explicitly — including the ones that are null.
+    ///
+    /// `JSONEncoder`'s synthesized conformance uses `encodeIfPresent` for an
+    /// optional, which DROPS the key when the value is nil. That would make
+    /// `probe --json` a document whose key set depends on the device: `info`
+    /// present for a camera with an HTTP API, absent for one behind a NAT. The
+    /// plan asks for stable keys, and a script's `jq '.info'` should not have to
+    /// know which kind of device answered — so the key is always written, and
+    /// null is a value rather than an absence.
+    ///
+    /// The same rule holds for every payload in this file: the key set is the
+    /// contract, and it does not vary by device.
+    func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(device, forKey: .device)
+        try container.encodeIfPresent(info, forKey: .info)
+        try container.encode(channels, forKey: .channels)
+        // Explicit null, not omission: the difference a script can rely on.
+        if info == nil {
+            try container.encodeNil(forKey: .info)
+        }
     }
 
     struct Info: Encodable, Sendable {
