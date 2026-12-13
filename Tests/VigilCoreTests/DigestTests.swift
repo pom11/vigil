@@ -158,6 +158,116 @@ final class DigestTests: XCTestCase {
         }
     }
 
+    // MARK: - algorithm token matching (Task 1.4b item 1)
+
+    /// Case- and hyphen-variants of the four published tokens name an
+    /// algorithm we CAN compute: they must resolve, not fall to MD5.
+    func testAlgorithmCaseAndHyphenVariantsResolve() throws {
+        let cases: [(String, DigestAlgorithm)] = [
+            ("MD5", .md5), ("md5", .md5),
+            ("SHA-256", .sha256), ("sha-256", .sha256), ("SHA256", .sha256),
+            ("MD5-sess", .md5Sess), ("md5-sess", .md5Sess), ("MD5SESS", .md5Sess),
+            ("SHA-256-sess", .sha256Sess), ("sha256-sess", .sha256Sess),
+            ("Sha256-Sess", .sha256Sess),
+        ]
+        for (token, expected) in cases {
+            let challenge = try DigestChallenge(header:
+                "Digest realm=\"r\", nonce=\"n\", algorithm=\(token)")
+            XCTAssertEqual(challenge.algorithm, expected, "token \(token)")
+        }
+    }
+
+    /// A token that names a digest we cannot compute -- a genuine RFC 8959
+    /// `SHA-512-256`, an invented name, or the empty token -- refuses to
+    /// parse as `.unsupportedAlgorithm(token)`, never silently as MD5.
+    func testUnknownAlgorithmThrowsUnsupportedAlgorithm() {
+        for token in ["SHA-512-256", "SHA-1", "bcrypt", ""] {
+            XCTAssertThrowsError(try DigestChallenge(header:
+                "Digest realm=\"r\", nonce=\"n\", algorithm=\(token)"), "token \(token.debugDescription)") { error in
+                XCTAssertEqual(error as? DigestError, .unsupportedAlgorithm(token))
+            }
+        }
+    }
+
+    /// An ABSENT algorithm parameter still means MD5 (RFC 7616 3.3) --
+    /// the default survives exactly as far as the spec carries it.
+    func testAbsentAlgorithmStillMeansMD5() throws {
+        let challenge = try DigestChallenge(header: "Digest realm=\"r\", nonce=\"n\"")
+        XCTAssertEqual(challenge.algorithm, .md5)
+    }
+
+    // MARK: - qop lists without auth (Task 1.4b item 2)
+
+    /// A server offering only modes other than `auth` requires protection
+    /// we do not emit; the old behaviour fell through to the RFC 2617
+    /// three-field answer, which such a server refuses. Refuse at parse.
+    func testQopWithoutAuthRefuses() {
+        for qop in ["auth-int", "auth-conf", "auth-int, auth-conf"] {
+            XCTAssertThrowsError(try DigestChallenge(header:
+                "Digest realm=\"r\", nonce=\"n\", qop=\"\(qop)\""), qop) { error in
+                XCTAssertEqual(error as? DigestError, .unsupportedQop(qop))
+            }
+        }
+    }
+
+    /// `auth` anywhere in the offered list is answerable, whatever else
+    /// the list names -- and the answer is the qop="auth" six-field form,
+    /// with the response pinned by an external hashlib derivation (the
+    /// script beside this suite's vectors, 3.4.1 order):
+    /// md5(md5("Mufasa:realm:pw") : N : 00000001 : C : auth : md5("GET:/y"))
+    /// = c1efb5ecb49bda71dc26eeb373f0a07e.
+    func testQopWithAuthAmongOthersSigns() throws {
+        let challenge = try DigestChallenge(header:
+            "Digest realm=\"realm\", nonce=\"N\", qop=\"auth-int, auth\", algorithm=MD5")
+        XCTAssertEqual(challenge.qop, ["auth-int", "auth"])
+        var authorizer = DigestAuthorizer(challenge: challenge)
+        let header = authorizer.header(method: "GET", uri: "/y",
+                                       username: "Mufasa", password: "pw", cnonce: "C")
+        XCTAssertTrue(header.contains("qop=auth"), header)
+        XCTAssertTrue(header.contains("response=\"c1efb5ecb49bda71dc26eeb373f0a07e\""), header)
+    }
+
+    /// An ABSENT qop still selects the RFC 2617 three-field form: no qop,
+    /// no nc, no cnonce on the wire, and the response is the 2617 formula,
+    /// pinned externally: md5(md5("u:r:p") : n : md5("GET:/x"))
+    /// = 3042aef13752cb1d63f6787a080ffdfc.
+    func testAbsentQopKeepsRFC2617Form() throws {
+        let challenge = try DigestChallenge(header: "Digest realm=\"r\", nonce=\"n\"")
+        XCTAssertTrue(challenge.qop.isEmpty)
+        var authorizer = DigestAuthorizer(challenge: challenge)
+        let header = authorizer.header(method: "GET", uri: "/x",
+                                       username: "u", password: "p")
+        XCTAssertFalse(header.contains("qop="), header)
+        XCTAssertFalse(header.contains("nc="), header)
+        XCTAssertFalse(header.contains("cnonce="), header)
+        XCTAssertTrue(header.contains("response=\"3042aef13752cb1d63f6787a080ffdfc\""), header)
+    }
+
+    /// Non-BMP scalars in a quoted value must parse without trapping --
+    /// the old `UniChar(scalars[i].value)` cast is a fatal fixed-width
+    /// overflow above U+FFFF, killing the process on hostile realm/nonce
+    /// content -- and must digest over their raw UTF-8 exactly as an
+    /// independent implementation does. Expected value: published-stdlib
+    /// hashlib run (3.4.1 six-field order, SHA-256) over realm
+    /// "cam\u{00E9}ra\u{1F600}", nonce "n\u{00F6}n1\u{10437}end", cnonce
+    /// "cn\u{1F600}x", nc 00000001, Mufasa / "Circle of Life", GET
+    /// /dir/index.html -- NOT produced by this codebase.
+    func testNonBMPScalarsInQuotedValuesParseAndDigest() throws {
+        let realm = "cam\u{00E9}ra\u{1F600}"
+        let nonce = "n\u{00F6}n1\u{10437}end"
+        let cnonce = "cn\u{1F600}x"
+        let challenge = try DigestChallenge(header:
+            "Digest realm=\"\(realm)\", nonce=\"\(nonce)\", qop=\"auth\", algorithm=SHA-256")
+        XCTAssertEqual(challenge.realm, realm)
+        XCTAssertEqual(challenge.nonce, nonce)
+        var authorizer = DigestAuthorizer(challenge: challenge)
+        let header = authorizer.header(method: "GET", uri: "/dir/index.html",
+                                       username: "Mufasa", password: "Circle of Life",
+                                       cnonce: cnonce)
+        XCTAssertTrue(header.contains(
+            "response=\"bed671cc5cd71d995f27c2ee2faff339ed972e83d2d1f36e139e232c808923cd\""), header)
+    }
+
     // MARK: - nc tracking
 
     func testNcIncrements() throws {

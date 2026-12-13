@@ -145,7 +145,7 @@ public final class DeviceHTTPClient: Sendable {
         // fresh challenge, a malformed one, none at all -- is a rejected
         // credential: mark the device so no later call ever re-sends it.
         let secondHeader = second.1.value(forHTTPHeaderField: "WWW-Authenticate")
-        let secondChallenge = secondHeader.flatMap { try? DigestChallenge(header: $0) }
+        let secondChallenge = try? Self.selectDigestChallenge(header: secondHeader)
         let mayReAnswer = Self.mayReAnswer(
             secondChallengeStale: secondChallenge?.stale ?? false,
             reAnswersUsed: 0)
@@ -213,23 +213,145 @@ public final class DeviceHTTPClient: Sendable {
                                  username: username, password: password)
     }
 
-    /// Parse the 401's challenges. Answerable = a Digest challenge that
-    /// parses. Basic over plain HTTP is a policy refusal (no credential
-    /// has been sent yet, so the device is not marked rejected); any
-    /// other unanswerable 401 surfaces as http(401).
+    /// Parse the 401's challenges. A real 401 can carry SEVERAL
+    /// WWW-Authenticate field lines (Axis, some Hikvision firmware: Basic +
+    /// Digest MD5 + Digest SHA-256, in any order); this client's transport
+    /// hands the collection as ONE comma-joined value (see
+    /// Exchange.parseHead), so the value is split on top-level
+    /// `Digest`/`Basic` scheme boundaries and every Digest segment is
+    /// parsed. The strongest digest we support answers (SHA-256 over MD5);
+    /// a Basic segment is never answered over plain HTTP — it is only ever
+    /// reported (basicOverPlainHTTP) when NO answerable Digest was offered
+    /// and nothing was sent. An unsupported algorithm/qop on a segment that
+    /// is the only Digest offered travels up untouched: our incapacity, not
+    /// a device event, with no Authorization ever sent past this point.
     private func digestChallenge(from response: HTTPURLResponse) throws -> DigestChallenge {
         let header = response.value(forHTTPHeaderField: "WWW-Authenticate")
-        if let header, let challenge = try? DigestChallenge(header: header) {
-            return challenge
+        do {
+            return try Self.selectDigestChallenge(header: header)
+        } catch DigestError.malformedChallenge {
+            // Nothing answerable and nothing to diagnose: the same
+            // http(401) an unparseable single challenge produced before.
+            throw DeviceError.http(401)
+        } catch is BasicOverPlainHTTPSignal {
+            if !device.tls { throw DeviceError.basicOverPlainHTTP }
+            throw DeviceError.http(401)
         }
-        if header?
-            .split(separator: ",")
-            .contains(where: { $0.trimmingCharacters(in: .whitespaces)
-                .hasPrefix("Basic") }) == true,
-           !device.tls {
-            throw DeviceError.basicOverPlainHTTP
+        // An unsupportedAlgorithm/unsupportedQop propagates untouched:
+        // our incapacity, not a device event -- nothing is sent past
+        // this point, so the device is NOT marked rejected.
+    }
+
+    // MARK: - Challenge collection (pure, tested directly)
+
+    /// Internal signal: Basic was the only scheme offered. Carries no
+    /// decision about the transport (that is the instance method's).
+    struct BasicOverPlainHTTPSignal: Error {}
+
+    /// Split a joined WWW-Authenticate value into challenge segments at
+    /// top-level scheme boundaries. A boundary is a `,` outside any
+    /// quoted-string followed (after blanks) by a scheme token we know —
+    /// `Digest` or `Basic`, case-insensitively, itself followed only by
+    /// blanks, `=`, `,` or end. Parameters of a single challenge (the
+    /// commas between `realm=`, `nonce=`, ...) are therefore never split
+    /// points unless a parameter value happens to be the literal scheme
+    /// word outside quotes, which RFC 7230 tokens exclude (`Digest` with a
+    /// trailing space is not a token).
+    static func splitChallengeSegments(_ header: String) -> [String] {
+        let schemes = ["Digest", "Basic"]
+        let scalars = Array(header.unicodeScalars)
+        var segments: [String] = []
+        var start = 0
+        var i = 0
+        var inQuote = false
+        while i < scalars.count {
+            let c = scalars[i]
+            if inQuote {
+                if c == "\\" { i += 2; continue }
+                if c == "\"" { inQuote = false }
+            } else if c == "\"" {
+                inQuote = true
+            } else if c == "," {
+                // Probe for a scheme token after blanks.
+                var j = i + 1
+                while j < scalars.count, scalars[j] == " " || scalars[j] == "\t" { j += 1 }
+                for scheme in schemes where matchScheme(scheme, at: j, in: scalars) {
+                    let slice = String(String.UnicodeScalarView(scalars[start..<i]))
+                        .trimmingCharacters(in: .whitespaces)
+                    if !slice.isEmpty { segments.append(slice) }
+                    start = j
+                    i = j - 1   // resume after the comma; the token re-scans normally
+                    break
+                }
+            }
+            i += 1
         }
-        throw DeviceError.http(401)
+        let tail = String(String.UnicodeScalarView(scalars[min(start, scalars.count)...]))
+            .trimmingCharacters(in: .whitespaces)
+        if !tail.isEmpty { segments.append(tail) }
+        return segments
+    }
+
+    /// Does the scheme word (case-insensitive) start at `at`, followed only
+    /// by a terminator a scheme may have (blank, '=', ',', end)?
+    private static func matchScheme(_ scheme: String, at: Int, in scalars: [Unicode.Scalar]) -> Bool {
+        let word = Array(scheme.unicodeScalars)
+        guard at + word.count <= scalars.count else { return false }
+        for (k, want) in word.enumerated()
+        where String(scalars[at + k]).lowercased() != String(want).lowercased() { return false }
+        let after = at + word.count
+        return after == scalars.count || scalars[after] == " " || scalars[after] == "\t"
+            || scalars[after] == "=" || scalars[after] == ","
+    }
+
+    /// The scheme word a segment starts with, lowercased, or nil.
+    static func scheme(of segment: String) -> String? {
+        let word = segment.prefix { $0 != " " && $0 != "\t" && $0 != "=" && $0 != "," }
+        let lower = word.lowercased()
+        return (lower == "digest" || lower == "basic") ? lower : nil
+    }
+
+    /// SHA-256-based digests outrank MD5-based ones; within one hash the
+    /// non-sess variant is preferred (equal strength, less state, wider
+    /// device support). Returns a rank, higher = stronger.
+    static func algorithmRank(_ algorithm: DigestAlgorithm) -> Int {
+        switch algorithm {
+        case .sha256: return 3
+        case .sha256Sess: return 2
+        case .md5: return 1
+        case .md5Sess: return 0
+        }
+    }
+
+    /// The one collection rule, in code: answer the strongest answerable
+    /// Digest; report a Basic-only answerability to the caller via
+    /// BasicOverPlainHTTPSignal; a lone unsupported algorithm/qop (and
+    /// nothing answerable) rethrows that diagnosis.
+    static func selectDigestChallenge(header: String?) throws -> DigestChallenge {
+        guard let header else { throw DigestError.malformedChallenge }
+        var best: (rank: Int, challenge: DigestChallenge)?
+        var incapacity: DigestError?
+        var sawBasic = false
+        for segment in splitChallengeSegments(header) {
+            switch scheme(of: segment) {
+            case "digest":
+                do {
+                    let challenge = try DigestChallenge(header: segment)
+                    let rank = algorithmRank(challenge.algorithm)
+                    if best == nil || rank > best!.rank { best = (rank, challenge) }
+                } catch let error as DigestError where error != .malformedChallenge {
+                    if incapacity == nil { incapacity = error }
+                } catch { /* malformed segment: it is not an answerable Digest */ }
+            case "basic":
+                sawBasic = true
+            default:
+                break   // unknown scheme: neither answer nor report
+            }
+        }
+        if let best { return best.challenge }
+        if let incapacity { throw incapacity }
+        if sawBasic { throw BasicOverPlainHTTPSignal() }
+        throw DigestError.malformedChallenge
     }
 
     private func validated(_ result: (Data, HTTPURLResponse)) throws -> (Data, HTTPURLResponse) {
@@ -534,8 +656,16 @@ final class Exchange: @unchecked Sendable {
                 // real chunked device shows up; the fakes never emit one.
                 return nil
             }
-            if headers[name] == nil {
-                headers[name] = value   // first wins, per RFC 9112 §5.2
+            if let existing = headers[name] {
+                // RFC 9112 5.2: repeated field lines are equivalent to one
+                // line whose value is the originals comma-joined. This is
+                // the ONLY place a multi-challenge 401 becomes visible --
+                // value(forHTTPHeaderField:) of the HTTPURLResponse built
+                // from this dict then hands the joined string to the
+                // challenge collector.
+                headers[name] = existing + ", " + value
+            } else {
+                headers[name] = value
             }
         }
         let contentLength = headers["content-length"].flatMap(Int.init)
