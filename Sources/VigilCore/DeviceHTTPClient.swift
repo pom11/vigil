@@ -194,16 +194,30 @@ public final class DeviceHTTPClient: Sendable {
         return password
     }
 
-    private func requestURL(_ path: String) throws -> URL {
+    /// Internal, not private: the IPv6 tests assert the exact URL built
+    /// for a zone-id host, which cannot be driven against a loopback fake.
+    func requestURL(_ path: String) throws -> URL {
         guard let port = device.httpPort, port > 0 else { throw DeviceError.unreachable }
         let scheme = device.tls ? "https" : "http"
         let normalized = path.hasPrefix("/") ? path : "/" + path
-        guard let base = URL(string: "\(scheme)://\(device.host):\(port)"),
+        guard let base = URL(string: "\(scheme)://\(Self.hostAuthority(device.host)):\(port)"),
               let url = URL(string: normalized, relativeTo: base)?.absoluteURL,
               url.host != nil else {
             throw DeviceError.unreachable
         }
         return url
+    }
+
+    /// The URL host component for a config host: an IPv6 literal gets
+    /// brackets (`fe80::1` -> `[fe80::1]`), because an unbracketed v6 in
+    /// `http://fe80::1:8000` parses as host `fe80` and sends a reachable
+    /// device to `.unreachable`. An already-bracketed literal is returned
+    /// untouched — never double-bracket. A zone id keeps its `%`, which
+    /// RFC 6874 §2 permits in a URI host. Purely lexical: validity is the
+    /// camera's business, not ours.
+    static func hostAuthority(_ host: String) -> String {
+        if host.hasPrefix("["), host.hasSuffix("]") { return host }
+        return host.contains(":") ? "[" + host + "]" : host
     }
 
     /// The exact request-target written on the request line. Digest `uri=`

@@ -461,6 +461,84 @@ final class DeviceHTTPClientTests: XCTestCase {
         XCTAssertFalse(rejected, "a TLS policy failure is not a credential event")
     }
 
+    // MARK: - IPv6 hosts
+
+    /// The URL-shaping seam, asserted as a truth table: an unbracketed v6
+    /// gains brackets, an already-bracketed one is untouched (never
+    /// double-bracketed), a zone id survives, and v4/hostname stay plain.
+    func testHostAuthorityTruthTable() {
+        XCTAssertEqual(DeviceHTTPClient.hostAuthority("fe80::1"), "[fe80::1]",
+                       "unbracketed v6 must gain brackets")
+        XCTAssertEqual(DeviceHTTPClient.hostAuthority("[fe80::1]"), "[fe80::1]",
+                       "already bracketed must never double-bracket")
+        XCTAssertEqual(DeviceHTTPClient.hostAuthority("fe80::1%en0"), "[fe80::1%en0]",
+                       "a zone id rides inside the brackets (RFC 6874)")
+        XCTAssertEqual(DeviceHTTPClient.hostAuthority("192.0.2.7"), "192.0.2.7")
+        XCTAssertEqual(DeviceHTTPClient.hostAuthority("cam.example"), "cam.example")
+    }
+
+    /// The built URL for a bracketed v6 host must carry the full address
+    /// and port, and the same for a zone-id host. A zone id cannot be
+    /// driven against the loopback fakes (a `%en0` scope is not this
+    /// machine's interface contract), so this is the string-building
+    /// proof the card allows — the drivable half (`::1`) is next.
+    func testIPv6LiteralBuildsARealURL() throws {
+        let secrets = MemorySecretStore()
+        func targetURL(host: String) throws -> URL {
+            let device = DeviceConfig(id: "v6-cam", vendor: .hikvision, host: host,
+                                      httpPort: 8123, username: "vigil-probe")
+            let client = DeviceHTTPClient(device: device, secrets: secrets,
+                                          guard: LockoutGuard(fileURL: Self.lockoutFile("v6")))
+            return try client.requestURL("/probe")
+        }
+        // Foundation's URL.host STRIPS the v6 brackets for a valid v6
+        // literal (measured) — which is exactly what NWEndpoint.Host
+        // wants at dial time. The bracketing proof is therefore: the
+        // string we BUILD is bracketed (truth table above + the zone-id
+        // case), and the URL that PARSES keeps host/port (below).
+        let bare = try targetURL(host: "fe80::1")
+        XCTAssertEqual(bare.host, "fe80::1")
+        XCTAssertEqual(bare.port, 8123)
+        let zone = try targetURL(host: "fe80::1%en0")
+        XCTAssertEqual(zone.port, 8123)
+        XCTAssertFalse(zone.absoluteString.contains("//fe80"),
+                       "the host part must be bracketed, not bare, in the URL string")
+        XCTAssertTrue(zone.absoluteString.hasPrefix("http://[fe80::1%25en0]:8123/"),
+                      "URL(string:) normalises the zone's % to %25 (RFC 6874's encoded form) — measured")
+        let bracketed = try targetURL(host: "[2001:db8::42]")
+        XCTAssertEqual(bracketed.host, "2001:db8::42",
+                       "documentation-range v6: config host and parsed host agree")
+        XCTAssertEqual(bracketed.absoluteString, "http://[2001:db8::42]:8123/probe")
+    }
+
+    /// The drivable half: a listener bound to the IPv6 loopback, reached
+    /// through the config host `::1`. This is a real connection over a
+    /// bracketed literal — if the brackets were missing, the digest
+    /// exchange could not even address the socket.
+    func testIPv6LoopbackConnection() async throws {
+        let raw = RawHTTPListener()
+        // One 401 challenge, then 200 for every later request: exactly
+        // the plain-then-answer exchange. Plain-first + one answer = two
+        // arrivals, both on a socket dialed to `[::1]:port` — zero or one
+        // would mean the v6 URL never connected: the connection is the
+        // proof, so the digest content itself is not asserted here.
+        raw.replyOnce(status: 401, headers: ["WWW-Authenticate": "Digest realm=\"vigil-test\", nonce=\"n1\", qop=\"auth\""])
+        let port = try await raw.start(tlsIdentity: nil, family: .ipv6)
+        let secrets = MemorySecretStore()
+        try secrets.setPassword("s", for: "v6-live")
+        let device = DeviceConfig(id: "v6-live", vendor: .hikvision, host: "::1",
+                                  httpPort: Int(port), username: "vigil-probe")
+        let client = DeviceHTTPClient(device: device, secrets: secrets,
+                                      guard: LockoutGuard(fileURL: Self.lockoutFile("v6-live")))
+        // Plain-first + one answer = two arrivals, both on a socket
+        // dialed to `[::1]:port`. Zero or one would mean the v6 URL
+        // never connected at all: the connection itself is the proof.
+        _ = try await client.get("/probe")
+        XCTAssertEqual(raw.requestCount, 2,
+                       "a full digest exchange ran over a bracketed v6 address")
+        raw.stop()
+    }
+
     // MARK: - Fixtures
 
     private struct TLSFixture {
@@ -599,6 +677,7 @@ final class RawHTTPListener: @unchecked Sendable {
     private nonisolated(unsafe) var listener: NWListener?
     private nonisolated(unsafe) var replyStatus = 200
     private nonisolated(unsafe) var replyHeaders: [String: String] = [:]
+    private nonisolated(unsafe) var firstReply: (Int, [String: String])?
     private nonisolated(unsafe) var _requestCount = 0
     private nonisolated(unsafe) var _sawAuthorization = false
     private nonisolated(unsafe) var _authorizationValues: [String] = []
@@ -608,6 +687,16 @@ final class RawHTTPListener: @unchecked Sendable {
         stateLock.lock()
         replyStatus = status
         replyHeaders = headers
+        stateLock.unlock()
+    }
+
+    /// The first request gets this reply; every later one gets 200. The
+    /// one-shot 401 a Digest exchange needs, without a verification
+    /// stack — for tests where the connection, not the auth, is what is
+    /// being proven.
+    func replyOnce(status: Int, headers: [String: String]) {
+        stateLock.lock()
+        firstReply = (status, headers)
         stateLock.unlock()
     }
 
@@ -621,6 +710,8 @@ final class RawHTTPListener: @unchecked Sendable {
         return _sawAuthorization
     }
 
+    enum Family: Sendable { case ipv4, ipv6 }
+
     /// The full Authorization header value of every request that arrived,
     /// in arrival order -- so "which scheme did the client ANSWER with" is
     /// a device-side observation, not a client-side log.
@@ -632,7 +723,7 @@ final class RawHTTPListener: @unchecked Sendable {
     /// Loopback TCP (optionally TLS), ephemeral port; resolves once on
     /// .ready — the FakeCam exactly-once discipline, own copy because
     /// VigilTestKit's StartOnce is module-internal.
-    func start(tlsIdentity: SecIdentity?) async throws -> Int {
+    func start(tlsIdentity: SecIdentity?, family: Family = .ipv4) async throws -> Int {
         let params: NWParameters
         if let tlsIdentity {
             // NWTLSOptions is not in the macOS SDK's public surface; the
@@ -648,7 +739,11 @@ final class RawHTTPListener: @unchecked Sendable {
         } else {
             params = .tcp
         }
-        params.requiredInterfaceType = .loopback
+        // ipv6 binds the IPv6 wildcard (::): the v6 loopback (::1) is
+        // then reachable, which is what the IPv6 client tests drive.
+        if family == .ipv4 {
+            params.requiredInterfaceType = .loopback
+        }
         let listener = try NWListener(using: params, on: .any)
         setListener(listener)
 
@@ -740,6 +835,10 @@ final class RawHTTPListener: @unchecked Sendable {
 
     private func currentReply() -> (Int, [String: String]) {
         stateLock.lock(); defer { stateLock.unlock() }
+        if let first = firstReply {
+            firstReply = nil      // one-shot: spent, steady reply from here on
+            return first
+        }
         return (replyStatus, replyHeaders)
     }
 
