@@ -12,8 +12,30 @@ public enum ConfigError: Error, Equatable, Sendable {
     case duplicateDeviceId(String)
     /// The TOML document could not be parsed or did not match the schema.
     case decodeFailed(String)
+    /// A device table carried a plaintext-credential key (`password`,
+    /// `passwd`, `secret`). The config format has no place for a
+    /// password: one that appears there is IGNORED at best and plaintext
+    /// on disk at worst, so it is a hard error. `key` is the offending
+    /// key name — the value is never carried, never printed.
+    case plaintextCredentialKey(deviceId: String?, key: String)
     /// The config directory could not be created or written.
     case writeFailed(String)
+}
+
+extension ConfigError: LocalizedError {
+    /// Actionable copy for the one case an operator must act on by hand.
+    /// The other cases kept the system default before this extension and
+    /// keep it now (`nil`): only the plaintext-key message was verified
+    /// end-to-end, so only it is written here.
+    public var errorDescription: String? {
+        switch self {
+        case .plaintextCredentialKey(let deviceId, let key):
+            let who = deviceId.map { "device '\($0)'" } ?? "a device"
+            return "\(who) has \(key) in the config file — a password there is ignored by vigil and readable by anyone with the file. Remove that line and store the secret in the Keychain instead (service io.github.pom11.vigil, account = the device id)."
+        default:
+            return nil
+        }
+    }
 }
 
 /// The vendor family of a device. Serialized as the lowercase enum name
@@ -50,7 +72,17 @@ public struct DeviceConfig: Codable, Sendable, Equatable {
     // Swift property names.
     private enum CodingKeys: String, CodingKey {
         case id, vendor, host, httpPort, rtspPort, tls, username, tlsPin, name, maxChannels
+        // Never encoded, never read as a value: listed ONLY so presence
+        // can be detected and rejected. A plaintext credential in the
+        // config file is inert (this coder ignores it) AND readable by
+        // anyone with the file, so it is refused, not honoured.
+        // No underscores: .convertFromSnakeCase cannot distort them.
+        case password, passwd, secret
     }
+
+    /// The forbidden keys in stable order, so the reported key is the
+    /// first one a file carries rather than a dictionary's guess.
+    private static let forbiddenCredentialKeys: [CodingKeys] = [.password, .passwd, .secret]
 
     public init(
         id: String,
@@ -78,6 +110,7 @@ public struct DeviceConfig: Codable, Sendable, Equatable {
 
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        try DeviceConfig.rejectPlaintextCredentialKey(in: c)
         self.id = try c.decode(String.self, forKey: .id)
         self.vendor = try c.decode(Vendor.self, forKey: .vendor)
         self.host = try c.decode(String.self, forKey: .host)
@@ -91,6 +124,24 @@ public struct DeviceConfig: Codable, Sendable, Equatable {
         self.name = try c.decodeIfPresent(String.self, forKey: .name)
         self.maxChannels = try c.decodeIfPresent(Int.self, forKey: .maxChannels) ?? 16
         try Config.validate(deviceId: self.id)
+    }
+
+    /// Refuse a device table that carries a plaintext-credential key.
+    ///
+    /// FIRST thing `init(from:)` does, ahead of the required-key decodes:
+    /// an operator who wrote a password into the file must hear about the
+    /// password, not about the first missing field. Reports the KEY and
+    /// never the value — the value is exactly what must not be echoed
+    /// into logs, terminals or bug reports.
+    private static func rejectPlaintextCredentialKey(
+        in c: KeyedDecodingContainer<CodingKeys>) throws {
+        for key in forbiddenCredentialKeys where c.contains(key) {
+            // The id may itself be absent or malformed; a nil id here is
+            // honest, and the follow-up decode reports that separately.
+            let deviceId = (try? c.decode(String.self, forKey: .id)) ?? nil
+            throw ConfigError.plaintextCredentialKey(deviceId: deviceId,
+                                                     key: key.stringValue)
+        }
     }
 
     public func encode(to encoder: any Encoder) throws {

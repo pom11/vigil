@@ -33,7 +33,10 @@ let package = Package(
         .target(name: "VigilDecode"),
         .target(name: "VigilTerm"),
         .target(name: "VigilTUI"),
-        .target(name: "VigilTestKit"),
+        // Depends on VigilCore for LockoutGuard.scratch() — the only
+        // product type this kit extends. Nothing in VigilCore depends
+        // back, so the graph stays a DAG.
+        .target(name: "VigilTestKit", dependencies: ["VigilCore"]),
         .executableTarget(
             name: "vigil",
             dependencies: [

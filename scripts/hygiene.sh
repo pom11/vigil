@@ -8,6 +8,9 @@
 #   - a co-author trailer line
 #   - an AI-attribution trailer line
 #   - a PEM private-key header line
+#   - in Tests/ only: a default-path guard construction (the bareguard
+#     rule below) — tests must inject their state path, never inherit the
+#     operator's
 #
 # Usage:   scripts/hygiene.sh [--patterns] [repo-dir]
 # Env:     VIGIL_LOG_RANGE   git log rev-args whose commit messages are scanned
@@ -115,6 +118,29 @@ for f in $(git ls-files); do
       fail=1
     fi
   done
+done
+
+# --- test-state rule: no default-path guard construction under Tests/ --------
+# A guard made without a fileURL resolves, at first use, to the operator's
+# real lockout.json beside the config file; a test ending in a rejected
+# credential writes a real device id there, and every later vigil run on
+# that machine then refuses before the socket. CI stays green because a
+# runner starts empty — the defect only bites the developer. Tests inject
+# a path: VigilTestKit's LockoutGuard.scratch() for the ordinary case, an
+# explicit defaultFileURL under a pinned VIGIL_CONFIG for the proof that
+# the default path itself persists (LockoutGuardTests' two-process child).
+# Tests/-scoped by design: Sources/ owns the default construction —
+# LockoutGuard.shared is its one legitimate home.
+# Pattern assembled from fragments, per this gate's own discipline.
+BARE_GUARD='LockoutGuard''\(\)'
+for f in $(git ls-files Tests/); do
+  [ -f "$f" ] || continue
+  ln=$(grep -En -e "$BARE_GUARD" "$f" | head -1 | cut -d: -f1 || true)
+  if [ -n "$ln" ]; then
+    # Name the rule, file and line only — same no-echo contract as above.
+    echo "hygiene: FORBIDDEN [bareguard] at $f:$ln"
+    fail=1
+  fi
 done
 
 # Commit messages: HEAD always, plus an explicit range when given.

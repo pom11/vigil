@@ -14,6 +14,12 @@ public enum DeviceError: Error, Equatable, Sendable {
     /// was refused earlier for that reason. Retrying is refused at the
     /// guard, before any socket, until `LockoutGuard.clear`.
     case credentialRejected(deviceId: String)
+    /// A fresh 401 arrived but no password is stored for this device in
+    /// the Keychain. Thrown BEFORE any credential is sent (there is none)
+    /// and the device is NOT marked rejected — a missing secret is a
+    /// config problem, not a device response, and the fix is an operator
+    /// action (`vigil` password-set for this device id), not a retry.
+    case missingCredential(deviceId: String)
     /// A Basic-only challenge arrived over plain HTTP. Basic carries the
     /// password on the wire; this client never sends Basic credentials
     /// over an unencrypted connection, and never sends any credential it
@@ -44,6 +50,8 @@ extension DeviceError: LocalizedError {
         switch self {
         case .credentialRejected(let deviceId):
             return "credential for device '\(deviceId)' was rejected; further requests are refused until the lockout guard is cleared"
+        case .missingCredential(let deviceId):
+            return "no password is stored in the Keychain for device '\(deviceId)'; set it before retrying (nothing was sent to the device)"
         case .basicOverPlainHTTP:
             return "device offered Basic over plain HTTP; credentials are never sent that way"
         case .tlsPinMismatch:
@@ -150,7 +158,7 @@ public final class DeviceHTTPClient: Sendable {
             secondChallengeStale: secondChallenge?.stale ?? false,
             reAnswersUsed: 0)
         guard mayReAnswer, let reChallenge = secondChallenge else {
-            await gate.markRejected(deviceId)
+            try await gate.markRejected(deviceId)
             throw DeviceError.credentialRejected(deviceId: deviceId)
         }
         let reAnswer = answerHeader(challenge: reChallenge, target: requestTarget(url),
@@ -158,7 +166,7 @@ public final class DeviceHTTPClient: Sendable {
         let third = try await send(path: url, authorization: reAnswer)
         if third.1.statusCode == 401 {
             // The re-answer was rejected too. That budget is spent.
-            await gate.markRejected(deviceId)
+            try await gate.markRejected(deviceId)
             throw DeviceError.credentialRejected(deviceId: deviceId)
         }
         return try validated(third)
@@ -178,24 +186,38 @@ public final class DeviceHTTPClient: Sendable {
 
     private func password() throws -> String {
         guard let password = try secrets.password(for: device.id), !password.isEmpty else {
-            // Not a DeviceError case in the plan: a missing secret is a
-            // config problem, not a device response. It fails before any
-            // credential could be sent, and the device is NOT marked.
-            throw DeviceError.unreachable
+            // Honest error: "unreachable" would send an operator chasing
+            // cables when the fix is one Keychain write. Nothing has been
+            // sent, so the device is NOT marked rejected.
+            throw DeviceError.missingCredential(deviceId: device.id)
         }
         return password
     }
 
-    private func requestURL(_ path: String) throws -> URL {
+    /// Internal, not private: the IPv6 tests assert the exact URL built
+    /// for a zone-id host, which cannot be driven against a loopback fake.
+    func requestURL(_ path: String) throws -> URL {
         guard let port = device.httpPort, port > 0 else { throw DeviceError.unreachable }
         let scheme = device.tls ? "https" : "http"
         let normalized = path.hasPrefix("/") ? path : "/" + path
-        guard let base = URL(string: "\(scheme)://\(device.host):\(port)"),
+        guard let base = URL(string: "\(scheme)://\(Self.hostAuthority(device.host)):\(port)"),
               let url = URL(string: normalized, relativeTo: base)?.absoluteURL,
               url.host != nil else {
             throw DeviceError.unreachable
         }
         return url
+    }
+
+    /// The URL host component for a config host: an IPv6 literal gets
+    /// brackets (`fe80::1` -> `[fe80::1]`), because an unbracketed v6 in
+    /// `http://fe80::1:8000` parses as host `fe80` and sends a reachable
+    /// device to `.unreachable`. An already-bracketed literal is returned
+    /// untouched — never double-bracket. A zone id keeps its `%`, which
+    /// RFC 6874 §2 permits in a URI host. Purely lexical: validity is the
+    /// camera's business, not ours.
+    static func hostAuthority(_ host: String) -> String {
+        if host.hasPrefix("["), host.hasSuffix("]") { return host }
+        return host.contains(":") ? "[" + host + "]" : host
     }
 
     /// The exact request-target written on the request line. Digest `uri=`
