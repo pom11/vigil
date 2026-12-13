@@ -40,6 +40,17 @@ public enum DeviceError: Error, Equatable, Sendable {
     /// An HTTP status that is not a success this client returns and not a
     /// 401 it knows how to answer.
     case http(Int)
+    /// A `Transfer-Encoding: chunked` body that ended before the last
+    /// chunk's terminating CRLF. Named for what actually happened: the
+    /// device WAS reachable, it answered, and the answer ran out. Returning
+    /// the bytes received so far would be the worse lie — a truncated
+    /// VAPIX JSON is the shape a caller would then parse and act on.
+    case bodyTruncated
+    /// A chunked body whose framing is broken in a way more data cannot
+    /// fix (a size line that is not hex, chunk data not closed by CRLF).
+    /// Distinct from `.bodyTruncated` because "wait and retry" is the
+    /// wrong advice for a device that frames its answers wrongly.
+    case bodyMalformed
     /// No usable connection (host/port unreachable, malformed URL, or the
     /// device has no HTTP port).
     case unreachable
@@ -62,6 +73,10 @@ extension DeviceError: LocalizedError {
             return "device request timed out"
         case .http(let status):
             return "device returned HTTP \(status)"
+        case .bodyTruncated:
+            return "device's chunked response ended before its final chunk; no part of the body is returned"
+        case .bodyMalformed:
+            return "device's chunked response violates the chunk framing (RFC 9112 7.1); no part of the body is returned"
         case .unreachable:
             return "device is not reachable"
         }
@@ -441,7 +456,8 @@ final class Exchange: @unchecked Sendable {
     private var resumed = false
 
     private var buffer = Data()
-    private var parsed: (status: Int, headers: [String: String], bodyStart: Int, contentLength: Int?)?
+    private var parsed: (status: Int, headers: [String: String], bodyStart: Int,
+                         contentLength: Int?, chunked: Bool)?
 
     /// A TLS policy decision (pin mismatch / unpinned), remembered so the
     /// surfaced error is the decision, never the generic handshake
@@ -572,10 +588,28 @@ final class Exchange: @unchecked Sendable {
                 }
                 if self.completeIfDone() { return }
                 if isComplete {
-                    // EOF before a full response: only meaningful if a
-                    // header had arrived without Content-Length (body
-                    // runs to close, per RFC 9112 §6.3).
-                    if let parsed = self.parsed, parsed.contentLength == nil {
+                    // EOF before a full response.
+                    if let parsed = self.parsed, parsed.chunked {
+                        // One last verdict with every byte that arrived. A
+                        // stream whose terminator rode in this same batch is
+                        // a legitimate success; one that ran out is a
+                        // TRUNCATED body and never the short one we hold —
+                        // handing back partial VAPIX JSON is how a caller
+                        // ends up acting on a device state that was never
+                        // reported whole.
+                        switch ChunkedBody.decode([UInt8](self.buffer[parsed.bodyStart...])) {
+                        case .complete(let body):
+                            self.succeed(status: parsed.status, headers: parsed.headers,
+                                         body: body)
+                        case .incomplete:
+                            self.finish(.failure(DeviceError.bodyTruncated))
+                        case .malformed:
+                            self.finish(.failure(DeviceError.bodyMalformed))
+                        }
+                    } else if let parsed = self.parsed, parsed.contentLength == nil {
+                        // Only meaningful if a header had arrived without
+                        // Content-Length (body runs to close, per
+                        // RFC 9112 §6.3).
                         let body = self.buffer[parsed.bodyStart...]
                         self.succeed(status: parsed.status, headers: parsed.headers,
                                      body: Data(body))
@@ -590,20 +624,50 @@ final class Exchange: @unchecked Sendable {
     }
 
     /// Parse the head as soon as it is complete; finish as soon as the
-    /// body length is satisfied. Returns true when the response is done.
+    /// FRAMING says the body is done — a satisfied `Content-Length` for a
+    /// length-framed body, the last chunk for a chunked one. Returns true
+    /// when the response is done.
     private func completeIfDone() -> Bool {
         if parsed == nil, let headEnd = Self.findHeadEnd(in: buffer) {
             guard let parsedHead = Self.parseHead(buffer[..<headEnd], url: url) else {
                 finish(.failure(DeviceError.unreachable))
                 return true
             }
-            parsed = (parsedHead.status, parsedHead.headers, headEnd + 4, parsedHead.contentLength)
-            if parsedHead.status == 204 || parsedHead.status == 304 || parsedHead.contentLength == 0 {
+            parsed = (parsedHead.status, parsedHead.headers, headEnd + 4,
+                      parsedHead.contentLength, parsedHead.chunked)
+            if parsedHead.status == 204 || parsedHead.status == 304 {
+                // A status that forbids a body: there is nothing to frame.
+                succeed(status: parsedHead.status, headers: parsedHead.headers, body: Data())
+                return true
+            }
+            if parsedHead.contentLength == 0, !parsedHead.chunked {
                 succeed(status: parsedHead.status, headers: parsedHead.headers, body: Data())
                 return true
             }
         }
-        if let parsed, let contentLength = parsed.contentLength {
+        guard let parsed else { return false }
+
+        if parsed.chunked {
+            // Chunk framing decides on its own verdict and a
+            // `Content-Length` is IGNORED here (RFC 9112 6.1: a sender that
+            // ships both means the transfer-coding, and a length-satisfied
+            // read would cut the body at the wrong byte and call it done).
+            switch ChunkedBody.decode([UInt8](buffer[parsed.bodyStart...])) {
+            case .complete(let body):
+                succeed(status: parsed.status, headers: parsed.headers, body: body)
+                return true
+            case .malformed:
+                // More bytes cannot fix framing that is already wrong:
+                // refuse now rather than spend the timeout budget.
+                finish(.failure(DeviceError.bodyMalformed))
+                return true
+            case .incomplete:
+                break   // a valid prefix: keep receiving
+            }
+            return false
+        }
+
+        if let contentLength = parsed.contentLength {
             let have = buffer.count - parsed.bodyStart
             if have >= contentLength {
                 let body = buffer[parsed.bodyStart..<(parsed.bodyStart + contentLength)]
@@ -658,8 +722,13 @@ final class Exchange: @unchecked Sendable {
         return nil
     }
 
+    /// The head parse. `chunked` is the framing verdict for the body: true
+    /// only when `Transfer-Encoding` names `chunked` and nothing else (see
+    /// `isChunked`). `contentLength` is still reported when present — a
+    /// sender that ships both is broken, and the caller decides which
+    /// framing wins (RFC 9112 6.1: Transfer-Encoding does).
     private static func parseHead(_ head: Data, url: URL)
-        -> (status: Int, headers: [String: String], contentLength: Int?)? {
+        -> (status: Int, headers: [String: String], contentLength: Int?, chunked: Bool)? {
         guard let text = String(data: head, encoding: .utf8) else { return nil }
         let lines = text.components(separatedBy: "\r\n")
         guard lines.count >= 2 else { return nil }
@@ -671,13 +740,6 @@ final class Exchange: @unchecked Sendable {
             guard let colon = line.firstIndex(of: ":") else { continue }
             let name = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
             let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-            if name == "transfer-encoding" {
-                // Deliberately unsupported: an exception-free parse would
-                // mis-read a chunked body as garbage. A chunked response
-                // is surfacing as a malformed head (unreachable) until a
-                // real chunked device shows up; the fakes never emit one.
-                return nil
-            }
             if let existing = headers[name] {
                 // RFC 9112 5.2: repeated field lines are equivalent to one
                 // line whose value is the originals comma-joined. This is
@@ -691,6 +753,30 @@ final class Exchange: @unchecked Sendable {
             }
         }
         let contentLength = headers["content-length"].flatMap(Int.init)
-        return (status, headers, contentLength)
+        let chunked = Self.isChunked(transferEncoding: headers["transfer-encoding"])
+        if headers["transfer-encoding"] != nil, !chunked {
+            // A coding this client cannot undo (`gzip`, a vendor token):
+            // the pre-1.4d refusal, unchanged. Reading those bytes as the
+            // body would hand back something that is not the body.
+            return nil
+        }
+        return (status, headers, contentLength, chunked)
+    }
+
+    /// The one Transfer-Encoding rule: a body is chunked only when the
+    /// coding list names `chunked` and NOTHING ELSE (RFC 9112 6.1 lists
+    /// codings innermost-first, so `gzip, chunked` means the payload under
+    /// the chunking is gzip — and this client has no gzip decoder).
+    /// Case-insensitive token match, blank-tolerant, and a repeated
+    /// `Transfer-Encoding: chunked` field line — which arrives comma-joined,
+    /// RFC 9112 5.2 — is accepted: the same coding twice decodes as once,
+    /// and refusing it would send a reachable Axis to `.unreachable`, the
+    /// exact failure this card exists to remove.
+    static func isChunked(transferEncoding: String?) -> Bool {
+        guard let transferEncoding else { return false }
+        let codings = transferEncoding.split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+            .filter { !$0.isEmpty }
+        return !codings.isEmpty && codings.allSatisfy { $0 == "chunked" }
     }
 }

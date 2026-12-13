@@ -42,6 +42,54 @@ public struct FakeRoute: Sendable {
     }
 }
 
+/// One chunk of a chunked response: the data bytes, plus an optional chunk
+/// extension written verbatim on the size line after the hex size (e.g.
+/// `;name=value`). Extensions are a real device/CDN shape and a decoder
+/// that reads the whole size line as a number breaks on them.
+public struct FakeChunk: Sendable {
+    public var data: Data
+    public var ext: String
+
+    public init(data: Data, ext: String = "") {
+        self.data = data
+        self.ext = ext
+    }
+}
+
+/// How a chunked response ends on the wire.
+public enum FakeChunkEnd: Sendable {
+    /// `0\r\n` + trailer lines + the terminating empty CRLF: conformant.
+    case terminator
+    /// `0\r\n` and nothing else, then close — the last chunk arrived, its
+    /// terminating CRLF did not.
+    case lastChunkOnly
+    /// No last chunk at all, then close — the body stops mid-stream.
+    case abrupt
+}
+
+/// A route answered with a real chunked body: the fake writes chunk
+/// framing onto the socket, one send per chunk, so the client sees genuine
+/// wire framing rather than a mocked decode. Never a `Content-Length` — a
+/// chunked response carrying one is a protocol violation, and the two
+/// framing paths must not be able to shadow each other.
+public struct FakeChunkedRoute: Sendable {
+    public var status: Int
+    public var contentType: String
+    public var chunks: [FakeChunk]
+    /// Trailer field lines written after the `0` size, e.g. `X-Trail: 1`.
+    public var trailers: [String]
+    public var end: FakeChunkEnd
+
+    public init(status: Int = 200, contentType: String, chunks: [FakeChunk],
+                trailers: [String] = [], end: FakeChunkEnd = .terminator) {
+        self.status = status
+        self.contentType = contentType
+        self.chunks = chunks
+        self.trailers = trailers
+        self.end = end
+    }
+}
+
 public enum FakeCamError: Error, Equatable {
     case alreadyStarted
     case listenerFailed(String)
@@ -61,6 +109,11 @@ public final class FakeCam: Sendable {
 
     // Lock-guarded (stateLock); the class is Sendable by construction.
     nonisolated(unsafe) private var routesStorage: [String: FakeRoute] = [:]     // key "METHOD path"
+    /// Chunked routes, same key space. Checked first: a method+path may be
+    /// registered in only one of the two tables in a given test, and this
+    /// order means a chunked registration can never be silently answered
+    /// with a Content-Length body.
+    nonisolated(unsafe) private var chunkedRoutesStorage: [String: FakeChunkedRoute] = [:]
     nonisolated(unsafe) private var requestsStorage: [RecordedRequest] = []
     nonisolated(unsafe) private var failedAuthStorage = 0
     nonisolated(unsafe) private var listener: NWListener?
@@ -87,6 +140,19 @@ public final class FakeCam: Sendable {
                       contentType: String, body: Data) -> Self {
         stateLock.lock()
         routesStorage["\(method) \(path)"] = FakeRoute(status: status, contentType: contentType, body: body)
+        stateLock.unlock()
+        return self
+    }
+
+    /// Register a CHUNKED response for an exact method + path: chunk
+    /// framing is written onto the socket, one `send` per unit (head, each
+    /// chunk, the last chunk), so the client decodes real wire framing and
+    /// a chunk may straddle TCP segments. Chunked answers carry no
+    /// `Content-Length`.
+    @discardableResult
+    public func route(_ method: String, _ path: String, chunked route: FakeChunkedRoute) -> Self {
+        stateLock.lock()
+        chunkedRoutesStorage["\(method) \(path)"] = route
         stateLock.unlock()
         return self
     }
@@ -298,9 +364,12 @@ public final class FakeCam: Sendable {
         stateLock.lock()
         requestsStorage.append(RecordedRequest(method: method, path: path, headers: headers, body: body))
         let route = routesStorage["\(method) \(path)"]
+        let chunkedRoute = chunkedRoutesStorage["\(method) \(path)"]
         stateLock.unlock()
 
-        if let route {
+        if let chunkedRoute {
+            writeChunked(chunkedRoute, on: connection)
+        } else if let route {
             write(response(status: route.status, contentType: route.contentType,
                            body: route.body, extraHeaders: nil), on: connection)
         } else {
@@ -379,6 +448,56 @@ public final class FakeCam: Sendable {
         var out = Data(head.utf8)
         out.append(body)
         return out
+    }
+
+    /// Chunk framing on the wire for one route: the head, then one `send`
+    /// per chunk, then the last chunk as its own unit — so a chunk boundary
+    /// is a real wire event and not a decode the test mocked. The
+    /// connection closes when the last unit is out of our hands.
+    private func writeChunked(_ route: FakeChunkedRoute, on connection: NWConnection) {
+        var head = "HTTP/1.1 \(route.status) \(Self.reasonPhrase(route.status))\r\n"
+        head += "Content-Type: \(route.contentType)\r\n"
+        head += "Transfer-Encoding: chunked\r\n"
+        head += "Connection: close\r\n"
+        head += "\r\n"
+        var units: [Data] = [Data(head.utf8)]
+
+        for chunk in route.chunks {
+            var unit = Data(String(format: "%x", chunk.data.count).utf8)
+            unit.append(Data(chunk.ext.utf8))          // chunk extension, verbatim
+            unit.append(Data("\r\n".utf8))
+            unit.append(chunk.data)
+            unit.append(Data("\r\n".utf8))             // the CRLF that closes a chunk
+            units.append(unit)
+        }
+
+        switch route.end {
+        case .terminator:
+            var last = Data("0\r\n".utf8)
+            for trailer in route.trailers {
+                last.append(Data("\(trailer)\r\n".utf8))
+            }
+            last.append(Data("\r\n".utf8))             // terminates the trailer section
+            units.append(last)
+        case .lastChunkOnly:
+            units.append(Data("0\r\n".utf8))
+        case .abrupt:
+            break                                      // no last chunk: the body just stops
+        }
+        writeUnits(units, from: 0, on: connection)
+    }
+
+    /// Sends in order, closing the connection once the LAST one is out.
+    /// Completion handlers for one connection arrive in send order, so the
+    /// framing cannot be re-ordered by the transport.
+    private func writeUnits(_ units: [Data], from index: Int, on connection: NWConnection) {
+        guard index < units.count else {
+            connection.cancel()
+            return
+        }
+        connection.send(content: units[index], completion: .contentProcessed { [weak self] _ in
+            self?.writeUnits(units, from: index + 1, on: connection)
+        })
     }
 
     private func write(_ data: Data, on connection: NWConnection) {
