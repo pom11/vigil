@@ -14,6 +14,12 @@ public enum DeviceError: Error, Equatable, Sendable {
     /// was refused earlier for that reason. Retrying is refused at the
     /// guard, before any socket, until `LockoutGuard.clear`.
     case credentialRejected(deviceId: String)
+    /// A fresh 401 arrived but no password is stored for this device in
+    /// the Keychain. Thrown BEFORE any credential is sent (there is none)
+    /// and the device is NOT marked rejected — a missing secret is a
+    /// config problem, not a device response, and the fix is an operator
+    /// action (`vigil` password-set for this device id), not a retry.
+    case missingCredential(deviceId: String)
     /// A Basic-only challenge arrived over plain HTTP. Basic carries the
     /// password on the wire; this client never sends Basic credentials
     /// over an unencrypted connection, and never sends any credential it
@@ -44,6 +50,8 @@ extension DeviceError: LocalizedError {
         switch self {
         case .credentialRejected(let deviceId):
             return "credential for device '\(deviceId)' was rejected; further requests are refused until the lockout guard is cleared"
+        case .missingCredential(let deviceId):
+            return "no password is stored in the Keychain for device '\(deviceId)'; set it before retrying (nothing was sent to the device)"
         case .basicOverPlainHTTP:
             return "device offered Basic over plain HTTP; credentials are never sent that way"
         case .tlsPinMismatch:
@@ -178,10 +186,10 @@ public final class DeviceHTTPClient: Sendable {
 
     private func password() throws -> String {
         guard let password = try secrets.password(for: device.id), !password.isEmpty else {
-            // Not a DeviceError case in the plan: a missing secret is a
-            // config problem, not a device response. It fails before any
-            // credential could be sent, and the device is NOT marked.
-            throw DeviceError.unreachable
+            // Honest error: "unreachable" would send an operator chasing
+            // cables when the fix is one Keychain write. Nothing has been
+            // sent, so the device is NOT marked rejected.
+            throw DeviceError.missingCredential(deviceId: device.id)
         }
         return password
     }

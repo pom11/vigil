@@ -112,6 +112,40 @@ final class DeviceHTTPClientTests: XCTestCase {
         XCTAssertEqual(cam.requests.count, 1)
     }
 
+    /// A device with no stored secret is a CONFIG problem, named as one:
+    /// a plain 401 arrives, the challenge is answerable, but there is no
+    /// password to answer with. That throws `missingCredential` — never
+    /// `unreachable`, which would blame the network for a missing
+    /// Keychain write — with zero requests passed auth, zero failed
+    /// attempts, and the guard untouched.
+    func testMissingSecretNamesTheDeviceAndStaysOffTheGuard() async throws {
+        let cam = FakeCam(username: "vigil-probe", password: "right-device-secret")
+        _ = cam.route("GET", "/probe", contentType: "text/plain",
+                      body: Data(Self.probeBody.utf8))
+        let base = try await cam.start()
+        defer { cam.stop() }
+
+        let secrets = MemorySecretStore()   // nothing stored for this id
+        let gate = LockoutGuard(fileURL: Self.lockoutFile("missing-secret"))
+        let client = Self.client(id: "secretless-cam", base: base,
+                                 secrets: secrets, gate: gate)
+
+        do {
+            _ = try await client.get("/probe")
+            XCTFail("a missing secret must throw, not answer the challenge")
+        } catch let error as DeviceError {
+            XCTAssertEqual(error, .missingCredential(deviceId: "secretless-cam"),
+                           "the error must name the device id")
+            XCTAssertTrue(error.errorDescription?.contains("Keychain") == true,
+                          "the message must name the fix, not the network")
+        }
+        XCTAssertEqual(cam.failedAuthCount, 0,
+                       "nothing credential-shaped ever left the client")
+        XCTAssertEqual(cam.requests.count, 0)
+        let rejected = await gate.isRejected("secretless-cam")
+        XCTAssertFalse(rejected, "a missing secret is not a credential rejection")
+    }
+
     // MARK: - Stale nonces
 
     /// After the 0.3c hook expires the issued nonces, the next get still
