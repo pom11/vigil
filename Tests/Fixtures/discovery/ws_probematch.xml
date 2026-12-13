@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"
+            xmlns:a="http://schemas.xmlsoap.org/ws/2004/08/addressing"
+            xmlns:d="http://schemas.xmlsoap.org/ws/2005/04/discovery"
+            xmlns:dn="http://www.onvif.org/ver10/network/wsdl">
+  <s:Header>
+    <a:RelatesTo>urn:uuid:00000000-0000-4000-8000-000000000000</a:RelatesTo>
+    <a:To>http://schemas.xmlsoap.org/ws/2004/08/addressing/role/anonymous</a:To>
+    <a:Action d:mustUnderstand="http://schemas.xmlsoap.org/ws/2005/04/discovery">
+      http://schemas.xmlsoap.org/ws/2005/04/discovery/ProbeMatches
+    </a:Action>
+    <d:AppSequence InstanceId="1700000000" MessageNumber="1" MinInstanceMatch="1"/>
+  </s:Header>
+  <s:Body>
+    <d:ProbeMatches>
+      <d:ProbeMatch>
+        <a:EndpointReference>
+          <a:Address>urn:uuid:12345678-90ab-cdef-0000-000000000001</a:Address>
+        </a:EndpointReference>
+        <d:Types>dn:NetworkVideoTransmitter tds:Device</d:Types>
+        <d:Scopes>onvif://www.onvif.org/name/Synth+gate onvif://www.onvif.org/hardware/AXIS-SYNTH-M0000 onvif://www.onvif.org/manufacturer/Axis+Communications onvif://www.onvif.org/type/ipcamera onvif://www.onvif.org/location/Depot</d:Scopes>
+        <d:XAddrs>http://198.51.100.21:80/onvif/device_service</d:XAddrs>
+        <d:MetadataVersion>1</d:MetadataVersion>
+      </d:ProbeMatch>
+    </d:ProbeMatches>
+  </s:Body>
+</s:Envelope>

@@ -524,14 +524,20 @@ final class UDPSocketChannel: @unchecked Sendable {
 // MARK: - Namespace-agnostic SAX
 
 protocol XMLSAXVisitor: AnyObject {
-    /// Character data of the element that just closed — trimmed, non-empty.
+    /// An element that just opened, by LOCAL name.
+    func open(_ name: String, attributes: [String: String])
+    /// Character data of the element that just closed, trimmed and non-empty.
     func text(_ name: String, _ chars: String)
+    /// An element that just closed, AFTER its text was delivered.
+    func close(_ name: String)
     /// An attribute of an element that just opened, by LOCAL name.
     func attribute(_ name: String, _ value: String)
 }
 
 extension XMLSAXVisitor {
+    func open(_ name: String, attributes: [String: String]) {}
     func text(_ name: String, _ chars: String) {}
+    func close(_ name: String) {}
     func attribute(_ name: String, _ value: String) {}
 }
 
@@ -546,6 +552,19 @@ final class XMLSAX: NSObject, XMLParserDelegate {
     static func parse(_ data: Data, visitor: XMLSAXVisitor) throws {
         let document = XMLSAX(visitor: visitor)
         let parser = XMLParser(data: data)
+        // ON, explicitly, because the default is OFF — and with it off,
+        // `elementName` is the QUALIFIED name. A document using a default
+        // xmlns (ISAPI's `DeviceInfo`) therefore keys the same either way,
+        // which is why 1.5 never noticed; a prefix-heavy document
+        // (WS-Discovery's SOAP envelope, `d:ProbeMatch`, `a:Address`) does not,
+        // and every element silently misses the visitor. This one line is the
+        // difference between "namespace-agnostic" and "default-xmlns-only".
+        //
+        // `shouldProcessNamespaces`, not `processNamespaces`: the latter is the
+        // swift-corelibs-foundation spelling and does not exist here, the same
+        // split that makes `setFeature(_:for:)` a compile error on Apple
+        // platforms.
+        parser.shouldProcessNamespaces = true
         parser.delegate = document
         if !parser.parse() {
             throw DiscoveryParseError.malformedXML(parser.parserError?.localizedDescription
@@ -561,8 +580,9 @@ final class XMLSAX: NSObject, XMLParserDelegate {
 
     func parser(_ parser: XMLParser, didStartElement elementName: String,
                 namespaceURI: String?, qualifiedName qName: String?,
-                attributes attributeDict: [String: String] = [:]) {
+                attributes attributeDict: [String: String]) {
         buffer = ""
+        visitor.open(elementName, attributes: attributeDict)
         for (key, value) in attributeDict { visitor.attribute(key, value) }
     }
 
@@ -573,6 +593,7 @@ final class XMLSAX: NSObject, XMLParserDelegate {
     func parser(_ parser: XMLParser, didEndElement elementName: String,
                 namespaceURI: String?, qualifiedName qName: String?) {
         flush(elementName)
+        visitor.close(elementName)
     }
 }
 

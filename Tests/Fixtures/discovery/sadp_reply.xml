@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<SADP xmlns="http://www.hikvision.com/ver20/XMLSchema" version="2.0">
+<model>DS-SYNTH0000-T</model>
+<serialNumber>SYNTHCAM00000A1B</serialNumber>
+<ip>192.0.2.10</ip>
+<httpPort>80</httpPort>
+<port>8000</port>
+<macAddress>00:11:22:33:44:55</macAddress>
+<dnsName>VIGIL-SYNTH-CAM</dnsName>
+<firmwareVersion>V9.5.99-synthetic-build00000000</firmwareVersion>
+<hardwareVersion>DS-SYNTH0000-T-V1</hardwareVersion>
+<isSupportRTPS>true</isSupportRTPS>
+</SADP>
