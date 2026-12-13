@@ -148,20 +148,26 @@ public actor LockoutGuard {
         if let loaded { return try loaded.get() }
         let url = fileURL ?? Self.defaultFileURL
         let result: Result<[LockoutRecord], LockoutStateError>
-        do {
-            let data = try Data(contentsOf: url)
-            do {
-                result = .success(try JSONDecoder().decode([LockoutRecord].self, from: data))
-            } catch {
-                result = .failure(.corrupt(error.localizedDescription))
-            }
-        } catch let error as CocoaError where error.code == .fileNoSuchFile {
+        // ENOENT, not the CocoaError enum: a missing file surfaces with
+        // POSIX codes across domains, and an enum match here would
+        // mis-classify "never marked anything" as corrupt (fail closed on
+        // an empty state — measured: markRejected threw on a fresh dir).
+        if !FileManager.default.fileExists(atPath: url.path) {
             result = .success([])          // never marked anything: no file yet
-        } catch {
-            // Present-but-unreadable is fail-closed territory, but the
-            // cause is recorded so a transient repair is re-read (see
-            // `clear`), not latched forever.
-            result = .failure(.unreadable(error.localizedDescription))
+        } else {
+            do {
+                let data = try Data(contentsOf: url)
+                do {
+                    result = .success(try JSONDecoder().decode([LockoutRecord].self, from: data))
+                } catch {
+                    result = .failure(.corrupt(error.localizedDescription))
+                }
+            } catch {
+                // Present-but-unreadable is fail-closed territory, but the
+                // cause is recorded so a later repair is re-read (see
+                // `clear`), not latched forever.
+                result = .failure(.unreadable(error.localizedDescription))
+            }
         }
         loaded = result
         return try result.get()

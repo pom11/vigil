@@ -106,11 +106,19 @@ public final class FakeCam: Sendable {
     /// Bind an ephemeral port on the loopback interface and start accepting.
     /// - Returns: the base URL, `http://127.0.0.1:<port>`.
     public func start() async throws -> URL {
+        try await start(on: nil)
+    }
+
+    /// Bind a FIXED port on the loopback interface — for tests that must
+    /// hand the same port to a second process (an ephemeral one would need
+    /// a handoff file and a bind race; a fixed one from a registration-
+    /// range value needs neither).
+    public func start(on port: NWEndpoint.Port?) async throws -> URL {
         try guardNotStarted()   // NSLock is unavailable from async contexts
 
         let params = NWParameters.tcp
         params.requiredInterfaceType = .loopback
-        let listener = try NWListener(using: params, on: .any)
+        let listener = try NWListener(using: params, on: port ?? .any)
         self.listener = listener
 
         let once = StartOnce<URL>()
