@@ -111,6 +111,75 @@ final class ConfigTests: XCTestCase {
         }
     }
 
+    /// One legal device table plus one extra `key = value` line. Both
+    /// pieces arrive interpolated, so no credential-shaped literal is
+    /// ever written into this file.
+    private func deviceTable(extraKey: String, extraValue: String) -> String {
+        """
+        [[devices]]
+        id = "cam-1"
+        vendor = "hikvision"
+        host = "192.0.2.50"
+        username = "admin"
+        \(extraKey) = "\(extraValue)"
+        """
+    }
+
+    /// A device table carrying a credential key is REFUSED, by key name.
+    /// Left alone it would decode successfully and be silently ignored —
+    /// an operator would believe the file holds a working credential while
+    /// that credential sits plaintext on disk. The value never appears in
+    /// the error, only the key does (canary asserted absent).
+    func testPlaintextCredentialKeysAreRejectedByNameNeverValue() throws {
+        let canary = "canary-" + "must-not-surface"
+        for key in ["password", "passwd", "secret"] {
+            let url = try temporaryConfigURL()
+            defer { try? FileManager.default.removeItem(at: url) }
+            try deviceTable(extraKey: key, extraValue: canary)
+                .write(to: url, atomically: true, encoding: .utf8)
+
+            XCTAssertThrowsError(try VigilConfig.load(from: url), "key \(key)") { error in
+                guard let configError = error as? ConfigError,
+                      case .plaintextCredentialKey(let deviceId, let named) = configError else {
+                    return XCTFail("key \(key): expected plaintextCredentialKey, got \(error)")
+                }
+                XCTAssertEqual(named, key, "the error must carry the key that was written")
+                XCTAssertEqual(deviceId, "cam-1", "and name the device it was written for")
+
+                let message = configError.localizedDescription
+                XCTAssertTrue(message.contains(key),
+                              "message must name the key \(key): \(message)")
+                XCTAssertTrue(message.contains("cam-1"), "and the device id")
+                XCTAssertTrue(message.localizedCaseInsensitiveContains("keychain"),
+                              "and point at the fix: \(message)")
+                XCTAssertFalse(message.contains(canary),
+                               "the stored value must never reach the message")
+            }
+        }
+    }
+
+    /// A legal table is unaffected: the guard rejects three names, not
+    /// every extra key.
+    func testAllowedKeysStillDecodeNextToTheGuard() throws {
+        let toml = """
+        [[devices]]
+        id = "cam-2"
+        vendor = "axis"
+        host = "192.0.2.51"
+        username = "root"
+        http_port = 80
+        tls = false
+        tls_pin = "AAECAwQFBgc="
+        name = "Porch"
+        """
+        let url = try temporaryConfigURL()
+        defer { try? FileManager.default.removeItem(at: url) }
+        try toml.write(to: url, atomically: true, encoding: .utf8)
+        let config = try VigilConfig.load(from: url)
+        XCTAssertEqual(config.devices.count, 1)
+        XCTAssertEqual(config.devices[0].tlsPin, "AAECAwQFBgc=")
+    }
+
     func testDefaultURLHonorsEnvironmentOverride() {
         // The env var is read per access; assert the shape, not a host.
         let url = VigilConfig.defaultURL
