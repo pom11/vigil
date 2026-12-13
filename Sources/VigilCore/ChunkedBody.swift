@@ -98,8 +98,7 @@ enum ChunkedBody {
     /// size. `nil` means the line has not fully arrived (the caller keeps
     /// reading, then calls again with more bytes — re-parsing a partial
     /// size line is harmless and rare).
-    private static func sizeLine(_ bytes: [UInt8], at start: Int)
-        -> SizeLine? {
+    static func sizeLine(_ bytes: [UInt8], at start: Int) -> SizeLine? {
         guard let lineEnd = findCRLF(bytes, from: start) else { return nil }
         var digits = start
         while digits < lineEnd, bytes[digits] != UInt8(ascii: ";") { digits += 1 }
@@ -111,14 +110,14 @@ enum ChunkedBody {
         return .ok(size: size, dataStart: lineEnd + 2)
     }
 
-    private enum SizeLine {
+    enum SizeLine {
         case ok(size: Int, dataStart: Int)
         case malformed
     }
 
     /// The index of the next CRLF at or after `from`, or nil if the stream
     /// has not delivered a complete line yet.
-    private static func findCRLF(_ bytes: [UInt8], from: Int) -> Int? {
+    static func findCRLF(_ bytes: [UInt8], from: Int) -> Int? {
         var i = from
         while i + 1 < bytes.count {
             if bytes[i] == 13, bytes[i + 1] == 10 { return i }
@@ -147,22 +146,28 @@ enum ChunkedBody {
 }
 
 extension ChunkedBody {
-    /// Incremental chunked decoder for the live receive loop: carries the
-    /// byte position and the body decoded so far ACROSS receives, so bytes
-    /// already consumed are never re-parsed. That removes the quadratic
-    /// re-scan (every body byte was re-walked after every receive) while
-    /// `decode(_:)`'s verdicts and the shared size-line rule stay exactly
-    /// as they were.
+    /// Incremental chunked decoder for the live receive loop: carries its
+    /// position, its remaining-byte count and its phase ACROSS receives, so
+    /// bytes already consumed are never re-parsed. That removes the
+    /// quadratic re-scan (every body byte was re-walked after every
+    /// receive) while `decode(_:)`'s verdicts stay exactly what they were.
     ///
-    /// Ownership is what keeps the statefulness honest: a value held by
-    /// exactly one `Exchange`, and an `Exchange` is one connection and one
-    /// response — a fresh request therefore constructs a fresh Cursor and
-    /// can never observe a previous request's position.
+    /// The three fields are ONE contract, never derived from each other:
+    /// every `.reading` return leaves `phase`, `position` and `remaining`
+    /// saying exactly where to continue. The bug this guards against is a
+    /// resumption that lands mid-chunk and re-reads chunk DATA as a size
+    /// line (a chunk that straddles a segment boundary — the 1.4d torture
+    /// payload exists precisely to catch that class).
+    ///
+    /// Ownership keeps the statefulness honest: a value held by exactly one
+    /// `Exchange`, and an `Exchange` is one connection and one response —
+    /// a fresh request therefore constructs a fresh Cursor and can never
+    /// observe a previous request's position.
     struct Cursor {
         /// What one `advance` decided. `exceedsCap` is reported by the
         /// CALLER as "the device sent too much" — it is a transfer-budget
         /// decision, not a framing outcome, so it is not an `Outcome`.
-        enum Decision {
+        enum Decision: Equatable, Sendable {
             /// Still valid framing, more bytes needed: keep receiving.
             case reading
             /// The decoded body has reached `maxBodyBytes` bytes. Reported
@@ -182,72 +187,100 @@ extension ChunkedBody {
         /// Chunk data consumed so far, framing removed.
         private(set) var body = Data()
 
-        /// The one trailer-section state: the `0` size line was consumed,
-        /// so lines now end at the terminating empty CRLF. There is no
-        /// other state, and none is needed — a trailer line is skipped,
-        /// never interpreted.
-        private var inLastChunk = false
+        /// Bytes of the CURRENT chunk's data not yet consumed. Meaningful
+        /// only while `phase == .data`.
+        private var remaining = 0
+
+        /// Where the cursor waits — the DURABLE phase, never re-derived
+        /// from the other fields:
+        /// * `.size`     — a size line is next, at `position`;
+        /// * `.data`     — the chunk at `position` still owes `remaining`
+        ///   data bytes;
+        /// * `.close`    — the chunk's data is DONE at `position`; its
+        ///   closing CRLF is being awaited/checked;
+        /// * `.trailers` — the last chunk's `0` line is consumed; trailer
+        ///   lines run until the terminating empty CRLF.
+        private enum Phase { case size, data, close, trailers }
+        private var phase: Phase = .size
 
         init() {}
 
         /// Consume as much valid framing as `bytes` allows and return the
         /// verdict. `bytes` is the whole body-so-far buffer — it only ever
-        /// grows by appends, so `position` stays a valid offset into it and
-        /// no consumed byte is ever visited twice.
+        /// grows by appends, so `position` stays a valid offset into it.
         mutating func advance(_ bytes: [UInt8], maxBodyBytes: Int) -> Decision {
             var i = position
             while true {
-                // --- cap: check at the top, so a stream that crossed it
-                // mid-chunk fails here even if its framing then goes wrong
+                // The cap at entry: a stream that met it earlier (or meets
+                // it right here) fails even if its framing then goes wrong
                 // or it never terminates.
                 if body.count >= maxBodyBytes {
                     position = i
                     return .exceedsCap
                 }
 
-                if !inLastChunk {
-                    // --- size line ---------------------------------------
-                    guard let size = ChunkedBody.sizeLine(bytes, at: i) else {
+                switch phase {
+                case .size:
+                    guard let line = ChunkedBody.sizeLine(bytes, at: i) else {
                         position = i
                         return .reading          // the line has not arrived yet
                     }
-                    switch size {
-                    case .malformed:
+                    guard case let .ok(size, dataStart) = line else {
                         position = i
                         return .malformed
-                    case .ok(let sizeValue, let dataStart):
-                        i = dataStart
-                        if sizeValue == 0 {
-                            inLastChunk = true   // trailer section from here on
-                            continue
-                        }
-                        // Exactly `size` data bytes, capped at what has
-                        // arrived: a chunk may straddle segment boundaries,
-                        // so a partial arrival is consumed and stays put.
-                        let take = min(sizeValue, bytes.count - i)
-                        body.append(contentsOf: bytes[i..<(i + take)])
-                        i += take
-                        if body.count >= maxBodyBytes {
-                            position = i
-                            return .exceedsCap
-                        }
-                        if i == bytes.count {
-                            position = i
-                            return .reading      // data still owed for this chunk
-                        }
-                        // Data complete: the mandatory closing CRLF follows.
-                        guard bytes.count >= i + 2 else {
-                            position = i
-                            return .reading      // a CR with its LF not arrived
-                        }
-                        guard bytes[i] == 13, bytes[i + 1] == 10 else {
-                            position = i
-                            return .malformed
-                        }
-                        i += 2
                     }
-                } else {
-                    // --- trailer lines until the terminating empty CRLF ---
+                    i = dataStart
+                    if size == 0 {
+                        phase = .trailers
+                        continue
+                    }
+                    remaining = size
+                    phase = .data
+                    continue
+
+                case .data:
+                    let take = min(remaining, bytes.count - i)
+                    body.append(contentsOf: bytes[i..<(i + take)])
+                    i += take
+                    remaining -= take
+                    if remaining > 0 {
+                        // The chunk still owes data: no framing decision is
+                        // possible until it arrives. Stay mid-chunk.
+                        position = i
+                        if body.count >= maxBodyBytes { return .exceedsCap }
+                        return .reading
+                    }
+                    phase = .close
+                    continue
+
+                case .close:
+                    // "CRLF not arrived" is exactly two cases: zero bytes,
+                    // or the lone CR of one — position stays AT the data
+                    // end in those (a re-read of a CR/LF pair is harmless).
+                    // One byte PAST a verified LF is a real chunk boundary.
+                    if bytes.count == i {
+                        position = i
+                        return .reading
+                    }
+                    if bytes[i] != 13 {
+                        position = i
+                        return .malformed        // chunk data not closed by a CR
+                    }
+                    if bytes.count == i + 1 {
+                        position = i
+                        return .reading          // a CR with its LF not arrived
+                    }
+                    guard bytes[i + 1] == 10 else {
+                        position = i
+                        return .malformed
+                    }
+                    i += 2
+                    position = i                 // consumed: the next line follows
+                    phase = .size
+                    continue
+
+                case .trailers:
+                    // Trailer lines until the terminating empty CRLF.
                     guard let lineEnd = ChunkedBody.findCRLF(bytes, from: i) else {
                         position = i
                         return .reading

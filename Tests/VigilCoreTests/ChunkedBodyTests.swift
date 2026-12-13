@@ -303,6 +303,116 @@ final class ChunkedBodyTests: XCTestCase {
         }
     }
 
+    // MARK: - The incremental Cursor (this card): same verdicts, one pass
+
+    /// The wire unit a FakeCam would write for one chunk: size line,
+    /// data, closing CRLF — framing a test never gets to fake.
+    private static func wireUnit(_ data: [UInt8], ext: String = "") -> [UInt8] {
+        var unit = Array(String(format: "%x", data.count).utf8)
+        unit.append(contentsOf: Array(ext.utf8))
+        unit.append(contentsOf: Array("\r\n".utf8))
+        unit.append(contentsOf: data)
+        unit.append(contentsOf: Array("\r\n".utf8))
+        return unit
+    }
+
+    /// Feed whole wire units, but cut the cumulative stream at EVERY byte
+    /// offset (one receive per offset, in order). An incremental decoder's
+    /// classic failure is a position that lands wrong when a unit
+    /// straddles a segment boundary; this walks all of them.
+    private static func feedPerByte(_ units: [[UInt8]], maxBodyBytes: Int)
+        -> ChunkedBody.Cursor.Decision {
+        var cursor = ChunkedBody.Cursor()
+        var seen: [UInt8] = []
+        var last: ChunkedBody.Cursor.Decision = .reading
+        for unit in units {
+            seen.append(contentsOf: unit)
+            for cut in 1...unit.count {
+                last = cursor.advance(Array(seen[0..<(seen.count - unit.count + cut)]),
+                                      maxBodyBytes: maxBodyBytes)
+                switch last {
+                case .complete, .malformed, .exceedsCap: return last
+                case .reading: break
+                }
+            }
+        }
+        return last
+    }
+
+    /// The regression proof for the re-scan removal: the SAME bytes, fed
+    /// incrementally (every 1.4d torture boundary included), decide exactly
+    /// what the pure function decides — body byte-identical, and no
+    /// segment boundary can turn a valid stream into anything else.
+    func testCursorPerByteFeedingMatchesDecoder() {
+        Self.assertLayout()
+        let units = Self.ranges.map { Self.wireUnit(Array(Self.payload[$0])) }
+            + [Array("0\r\nX-T: 1\r\n\r\n".utf8)]
+        let verdict = Self.feedPerByte(units, maxBodyBytes: .max)
+        guard case .complete(let body) = verdict else {
+            return XCTFail("per-byte feeding of a conformant stream must complete; got \(verdict)")
+        }
+        XCTAssertEqual([UInt8](body), Self.payload)
+
+        // And decode() over the SAME stream: complete at the end, with the
+        // identical bytes. (A per-unit prefix check would be meaningless
+        // here — a conformant stream is COMPLETE once its final CRLF has
+        // arrived; only a cut MID-final-CRLF could differ, and the
+        // cursor's per-byte walk above is the strong form of that check.)
+        var full: [UInt8] = []
+        for unit in units { full.append(contentsOf: unit) }
+        XCTAssertEqual(ChunkedBody.decode(full), .complete(Data(Self.payload)))
+    }
+
+    /// "A fresh request must never observe a previous request's cursor."
+    /// The type-level half of the ownership rule: distinct values, and a
+    /// value mid-stream has no way to leak into one that starts fresh.
+    func testCursorInstancesAreIndependent() {
+        let bytesA = Array("5\r\nhello\r\n0\r\n\r\n".utf8)
+        let bytesB = Array("6\r\nABCDEF\r\n0\r\n\r\n".utf8)
+
+        var a = ChunkedBody.Cursor()
+        var b = ChunkedBody.Cursor()
+        // a stops mid-stream: consumed the size line and 2 data bytes.
+        XCTAssertEqual(a.advance(Array(bytesA[0..<8]), maxBodyBytes: .max), .reading)
+        // b is a "fresh request": its own advance sees only its own stream.
+        XCTAssertEqual(b.advance(bytesB, maxBodyBytes: .max), .complete(Data("ABCDEF".utf8)))
+        // a resumes to its own body, unaffected by b having completed.
+        XCTAssertEqual(a.advance(bytesA, maxBodyBytes: .max), .complete(Data("hello".utf8)))
+    }
+
+    /// The cap is a HARD limit: a body that reaches `maxBodyBytes` bytes is
+    /// already too much. Boundary semantics asserted here so the client's
+    /// off-by-one gate has a definition to be correct against.
+    func testCursorCapBoundary() {
+        // Exactly the cap: exceeds.
+        var a = ChunkedBody.Cursor()
+        XCTAssertEqual(a.advance(Array("4\r\nabcd\r\n".utf8), maxBodyBytes: 4), .exceedsCap)
+        // One under the cap: still reading, no premature refusal.
+        var b = ChunkedBody.Cursor()
+        XCTAssertEqual(b.advance(Array("3\r\nabc\r\n".utf8), maxBodyBytes: 4), .reading)
+        // The cap fires MID-chunk, before any terminator exists.
+        var c = ChunkedBody.Cursor()
+        XCTAssertEqual(c.advance(Array("10\r\n0123456789abcdefghij\r\n".utf8),
+                                 maxBodyBytes: 8), .exceedsCap)
+    }
+
+    /// Precedence as a decision: a stream that crosses the cap is
+    /// "the device sent too much" even when the SAME batch would also be
+    /// truncatable (no terminator) or frame wrongly AFTER the cap was
+    /// already met. The size verdict is about bytes this process refuses
+    /// to hold; framing advice past that point is noise.
+    func testCursorCapBeatsTruncationAndMalformed() {
+        // A malformed closing CRLF — but the cap is met by the data first.
+        var a = ChunkedBody.Cursor()
+        XCTAssertEqual(a.advance(Array("4\r\nabcdz\r\n0\r\n\r\n".utf8), maxBodyBytes: 4),
+                       .exceedsCap)
+        // A perfectly-formed but endless stream: no terminator ever; the
+        // cap still ends it.
+        var b = ChunkedBody.Cursor()
+        XCTAssertEqual(b.advance(Array("2\r\nab\r\n2\r\ncd\r\n".utf8), maxBodyBytes: 3),
+                       .exceedsCap)
+    }
+
     /// The head-side rule, asserted as a truth table: only a coding list
     /// that is exactly `chunked` selects the chunked path.
     func testIsChunkedTruthTable() {
