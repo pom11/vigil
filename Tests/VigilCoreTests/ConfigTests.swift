@@ -181,8 +181,27 @@ final class ConfigTests: XCTestCase {
     }
 
     func testDefaultURLHonorsEnvironmentOverride() {
-        // The env var is read per access; assert the shape, not a host.
-        let url = VigilConfig.defaultURL
-        XCTAssertTrue(url.path.hasSuffix("vigil/vigil.toml"), url.path)
+        // The environment IS the subject, so this test owns it outright:
+        // setenv/unsetenv around, never an ambient value. An inherited
+        // VIGIL_CONFIG — which scripts/check.sh now exports to a sandbox
+        // for the whole run — made the old "assert the shape" version
+        // fail on another run's path shape. A test may not read state it
+        // does not control, env included.
+        let saved = getenv("VIGIL_CONFIG").map { String(cString: $0) }
+        defer {
+            if let saved { setenv("VIGIL_CONFIG", saved, 1) } else { unsetenv("VIGIL_CONFIG") }
+        }
+        setenv("VIGIL_CONFIG", "/tmp/vigil-override/vigil.toml", 1)
+        XCTAssertEqual(VigilConfig.defaultURL.path, "/tmp/vigil-override/vigil.toml",
+                       "VIGIL_CONFIG overrides the default location")
+        unsetenv("VIGIL_CONFIG")
+        // No override: the default lands in Application Support, shape
+        // asserted off the process's own home — never a host-specific
+        // literal.
+        let home = FileManager.default.urls(for: .applicationSupportDirectory,
+                                            in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
+        XCTAssertEqual(VigilConfig.defaultURL.path,
+                       home.appendingPathComponent("vigil/vigil.toml").path)
     }
 }
