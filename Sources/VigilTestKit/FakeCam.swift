@@ -255,14 +255,15 @@ public final class FakeCam: Sendable {
             realm: Self.realm, method: method, algorithm: algorithm)
         // The nonce set and the full request target are the server-side
         // bindings: a fabricated or spent nonce, or a uri other than this
-        // request's target, is a failed auth attempt -- exactly what a
-        // real device rejects -- not a route miss.
-        stateLock.lock()
-        let validNonces = issuedNoncesStorage
-        stateLock.unlock()
+        // request's target, is a failed auth attempt -- exactly what a real
+        // device rejects -- not a route miss.
+        let snapshot: Set<String> = {
+            stateLock.lock(); defer { stateLock.unlock() }
+            return issuedNoncesStorage
+        }()
         guard let parsed = try? parseDigestAuthorization(authHeader),
               digestVerifies(parsed: parsed, expected: expected,
-                             requestTarget: target, issuedNonces: validNonces) else {
+                             requestTarget: target, issuedNonces: snapshot) else {
             bumpFailedAuth()
             write(response(status: 401, contentType: "text/plain; charset=utf-8",
                            body: Data("unauthorized\n".utf8),
@@ -270,10 +271,20 @@ public final class FakeCam: Sendable {
                   on: connection)
             return
         }
-        if let nonce = parsed.nonce {
-            stateLock.lock()
-            issuedNoncesStorage.remove(nonce)   // one-shot; see challengeHeaderValue
-            stateLock.unlock()
+        // Verified success: the one-shot nonce is now consumed -- atomically.
+        // The claim decides: a concurrent connection that verified against
+        // the same still-issued nonce but loses the claim is refused and
+        // counted, exactly as a replay of a spent nonce must be. Ordering
+        // from Task 1.3 is kept by construction: the claim runs only on
+        // this branch, so a verification failure -- a wrong password -- can
+        // never reach it, never spends the nonce.
+        if let nonce = parsed.nonce, !consumeNonceIfIssued(nonce) {
+            bumpFailedAuth()
+            write(response(status: 401, contentType: "text/plain; charset=utf-8",
+                           body: Data("unauthorized\n".utf8),
+                           extraHeaders: ["WWW-Authenticate": challengeHeaderValue()]),
+                  on: connection)
+            return
         }
 
         stateLock.lock()
@@ -295,6 +306,23 @@ public final class FakeCam: Sendable {
         stateLock.lock()
         failedAuthStorage += 1
         stateLock.unlock()
+    }
+
+    /// Atomic claim of a one-shot nonce: removes and returns whether THIS
+    /// call consumed it, check and removal in ONE lock section. Returns
+    /// false for a nonce never issued AND for one a concurrent verified
+    /// request claimed first -- both are "you are not the first verified
+    /// presentation", which is exactly the replay case the one-shot rule
+    /// exists to catch (Task 1.4b item 5: the old code checked a snapshot
+    /// and removed later, so two connections could both pass the check).
+    ///
+    /// Contract with `serve` (Task 1.3 ordering, kept): call only AFTER
+    /// digest verification passed, so a wrong-password attempt never
+    /// reaches this method and never spends a valid nonce.
+    func consumeNonceIfIssued(_ nonce: String) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return issuedNoncesStorage.remove(nonce) != nil
     }
 
     // MARK: - Wire format
