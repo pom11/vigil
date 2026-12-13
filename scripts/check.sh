@@ -102,13 +102,21 @@ else
   fi
   # Whole-run count: every executed case prints exactly one
   #   Test Case '-[Bundle.Suite case]' passed|failed (X seconds).
-  # line, so the count is right for any number of test targets. The old
+  # XCTest line, and swift-testing prints
+  #   ✔ Test case() passed after X seconds. / ✘ Test case() failed after …
+  # so both shapes are matched — a swift-testing-only run used to count 0
+  # (the same silent under-report this row exists to prevent). swift-
+  # testing issue lines (`✘ Test … recorded an issue …`) and the run
+  # summary (`✔ Test run with N tests …`) match neither, by design: an
+  # executed-but-failed case has exactly one `failed` line, the run
+  # summary would double-count the run. The count is right for any number
+  # of test targets either way. The old
   # `grep 'Executed N' | tail -1` kept a single per-target aggregate
   # (under-reported once a second target existed), and summing every
   # `Executed N tests` line double-counts (SwiftPM prints per-suite
   # aggregates *and* a per-target aggregate). A skipped case printed as
   # `skipped` is not an executed case and is not counted.
-  tcount=$(printf '%s\n' "$tstout" | grep -cE "^Test Case '.*' (passed|failed)" || true)
+  tcount=$(printf '%s\n' "$tstout" | grep -cE "^Test Case '.*' (passed|failed)|^✔ Test .*\) passed after |^✘ Test .*\) failed after " || true)
   [ -n "$tcount" ] || tcount=0
   twarn=$(printf '%s\n' "$tstout" | grep -c 'warning:' || true)
   if [ "$trc" -eq 0 ]; then
