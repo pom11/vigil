@@ -1,0 +1,16 @@
+{
+  "streamprofilelist": [
+    {
+      "name": "profile_1",
+      "parameters": "videocodec=h265&resolution=1920x1080&fps=30"
+    },
+    {
+      "name": "profile_2",
+      "parameters": "videocodec=h264&resolution=640x360&fps=10&rotation=00"
+    },
+    {
+      "name": "profile_3",
+      "parameters": "videocodec=mjpeg&resolution=640x360&compression=30"
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+# Synthetic param.cgi output, invented for tests. NOT from a real device.
+# Shape follows `param.cgi?action=list&group=ImageSource`: key=value lines,
+# [section] headers, double-quoted values containing spaces.
+[root.ImageSource]
+root.ImageSource.NSources=2
+root.ImageSource.1.Name="Vigil Test Cam A"
+root.ImageSource.1.ServiceType=VAPIX
+root.ImageSource.2.Name="Vigil Test Cam B"
+# A key the parser has never seen: it must be tolerated, not fatal.
+root.ImageSource.1.SyntheticUnknownKey=somefuturevalue
+# A line that is not a parameter line at all: no '=', tolerated.
+this line is not a parameter

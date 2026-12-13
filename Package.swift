@@ -39,6 +39,10 @@ let package = Package(
             ]
         ),
         .testTarget(
+            name: "VigilAxisTests",
+            dependencies: ["VigilAxis"]
+        ),
+        .testTarget(
             name: "VigilCoreTests",
             dependencies: ["VigilCore", "VigilTestKit"]
         ),
