@@ -112,7 +112,7 @@ enum DiscoverHint {
 enum DiscoverTable {
     static func text(_ devices: [DiscoveredDevice], secondsLabel: String) -> String {
         if devices.isEmpty {
-            return "no device answered within \(secondsLabel) — a normal outcome on a quiet network. "
+            return "no device answered within \(secondsLabel) s — a normal outcome on a quiet network. "
                 + "Nothing was added, written, or changed."
         }
         let header = ["HOST", "VENDOR", "MODEL", "SERIAL", "SOURCE"]
@@ -217,10 +217,22 @@ extension VigilCommand {
         @Option(help: "Seconds to listen for replies (default 3.0)") var timeout: Double = 3.0
         @Flag(help: "Emit JSON") var json = false
 
+        /// The timeout guard as a pure function — the range pinned offline.
+        /// (Reading `@Option` values off a hand-made, unparsed command
+        /// ABORTS the process, a trap this card's first test attempt sprang
+        /// the hard way; exit codes themselves are proven from the real
+        /// binary, as they were for 1.9.)
+        static func timeoutError(_ timeout: Double) -> String? {
+            guard timeout > 0, timeout <= 60 else {
+                return "vigil discover: --timeout must be greater than 0 and at most 60 seconds"
+            }
+            return nil
+        }
+
         mutating func run() async throws {
             let output = Output(json: json)
-            guard timeout > 0, timeout <= 60 else {
-                output.error("vigil discover: --timeout must be greater than 0 and at most 60 seconds")
+            if let usageError = Self.timeoutError(timeout) {
+                output.error(usageError)
                 throw ExitCode(VigilExit.usage.code)
             }
             // No do/catch: the probe path cannot throw, so there is no error to
