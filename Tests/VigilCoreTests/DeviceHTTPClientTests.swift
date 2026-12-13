@@ -225,6 +225,36 @@ final class DeviceHTTPClientTests: XCTestCase {
         XCTAssertFalse(rejected, "our incapacity is not the device rejecting a credential")
     }
 
+    // MARK: - qop without auth (Task 1.4b item 2)
+
+    /// Same refusal shape as the unsupported algorithm: the client throws
+    /// `DigestError.unsupportedQop` with only the plain first bite on the
+    /// wire, no Authorization written, and the guard clean.
+    func testQopWithoutAuthRefusesWithNothingSent() async throws {
+        let raw = RawHTTPListener()
+        raw.reply(status: 401, headers: ["WWW-Authenticate":
+            "Digest realm=\"vigil-test\", nonce=\"n1\", qop=\"auth-int\", algorithm=MD5"])
+        let port = try await raw.start(tlsIdentity: nil)
+        defer { raw.stop() }
+
+        let secrets = MemorySecretStore()
+        try secrets.setPassword("probe-secret", for: "qop-cam")
+        let gate = LockoutGuard()
+        let client = Self.client(id: "qop-cam", host: "127.0.0.1", port: port,
+                                 tls: false, secrets: secrets, gate: gate)
+
+        do {
+            _ = try await client.get("/probe")
+            XCTFail("a qop list without auth must be refused, not answered in 2617 form")
+        } catch let error as DigestError {
+            XCTAssertEqual(error, .unsupportedQop("auth-int"))
+        }
+        XCTAssertEqual(raw.requestCount, 1, "only the plain first bite arrived")
+        XCTAssertFalse(raw.sawAuthorizationHeader, "no Authorization on the wire")
+        let rejected = await gate.isRejected("qop-cam")
+        XCTAssertFalse(rejected, "our incapacity is not the device rejecting a credential")
+    }
+
     // MARK: - Timeout (measured)
 
     /// 192.0.2.1:9 is TEST-NET-1 (RFC 5737), the planned black-hole

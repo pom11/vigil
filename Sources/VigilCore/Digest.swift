@@ -27,10 +27,10 @@
 //   UTF-8, which is what a `charset="UTF-8"` challenge requires.
 //
 // Scope: qop "auth" and the qop-less RFC 2617 legacy form. `auth-int` and
-// userhash are not implemented; a challenge whose qop list lacks "auth"
-// (and is not absent) produces a header without the qop trio, which a
-// qop-requiring server will refuse -- visible as a 401, never as a silent
-// success.
+// userhash are not implemented; a challenge whose qop list is present and
+// lacks "auth" (and is not absent) throws `DigestError.unsupportedQop` at
+// parse time -- we refuse to sign an answer a qop-requiring server would
+// refuse, rather than spend the request on a 401.
 
 import CryptoKit
 import Foundation
@@ -54,6 +54,15 @@ public enum DigestError: Error, Equatable {
     /// about us, "this header is garbage" is about the device, and an
     /// operator reading the log needs to know which machine is broken.
     case unsupportedAlgorithm(String)
+    /// The challenge offers a qop list, present and non-empty, that does
+    /// not include `auth` -- the only qop mode this client implements
+    /// (alongside the qop-LESS RFC 2617 form, which an absent parameter
+    /// still selects). Answering such a challenge means signing something
+    /// the server cannot accept, so it is refused here. A separate case
+    /// from `.unsupportedAlgorithm` for the same reason: algorithm and
+    /// qop are different knobs, and the fix an operator reaches for is
+    /// different too.
+    case unsupportedQop(String)
 }
 
 /// A parsed `WWW-Authenticate: Digest ...` challenge.
@@ -64,8 +73,10 @@ public enum DigestError: Error, Equatable {
 /// server that issued one is broken, so surfacing it beats signing garbage.
 /// It throws `DigestError.unsupportedAlgorithm` when a present
 /// `algorithm=` token names a digest this client cannot compute (RFC 7616
-/// 3.3 gives the MD5 default only to an absent parameter). Everything else
-/// is tolerated: an unrecognised qop token simply is not in `qop`.
+/// 3.3 gives the MD5 default only to an absent parameter), and
+/// `DigestError.unsupportedQop` when a present qop list lacks `auth`.
+/// Everything else is tolerated: an unrecognised qop token alongside
+/// `auth` simply stays in `qop` without entering the digest.
 public struct DigestChallenge: Sendable {
     public var realm: String?
     public var nonce: String?
@@ -136,6 +147,13 @@ public struct DigestChallenge: Sendable {
             qopList = qopValue.split(separator: ",", omittingEmptySubsequences: true)
                 .map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
                 .filter { !$0.isEmpty }
+        }
+        // A qop parameter that is PRESENT and names modes, none of them
+        // "auth", is a server requiring protection we cannot emit -- an
+        // RFC 2617 answer would be refused. An absent qop (or the
+        // degenerate empty value, naming no mode) remains the 2617 form.
+        if let qopValue, !qopList.isEmpty, !qopList.contains("auth") {
+            throw DigestError.unsupportedQop(qopValue)
         }
         // RFC 7616 3.3: an ABSENT algorithm parameter means MD5 — only an
         // absent one. A present token must name a digest we can compute;
@@ -236,8 +254,12 @@ public struct DigestAuthorizer: Sendable {
                                 password: String, cnonce: String? = nil) -> String {
         nc += 1
         let ncToken = String(format: "%08x", nc)   // 3.2.2: hex, no "0x"
-        let challengeUsesAuth = challenge.qop.contains("auth")
-        let useQopAuth = challenge.qop.isEmpty || challengeUsesAuth
+        // The six-field 3.4.1 form is used iff the challenge asked for
+        // qop="auth". An ABSENT qop is the RFC 2617 three-field form: a
+        // qop/nc/cnonce trio the server never requested is a digest that
+        // server cannot even recompute. A present list without "auth" was
+        // already refused at DigestChallenge.init (unsupportedQop).
+        let useQopAuth = challenge.qop.contains("auth")
         // An empty-string cnonce is a caller-supplied value, not "none".
         let cnonceValue = cnonce ?? (useQopAuth ? Self.randomToken() : "")
 

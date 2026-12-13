@@ -196,6 +196,53 @@ final class DigestTests: XCTestCase {
         XCTAssertEqual(challenge.algorithm, .md5)
     }
 
+    // MARK: - qop lists without auth (Task 1.4b item 2)
+
+    /// A server offering only modes other than `auth` requires protection
+    /// we do not emit; the old behaviour fell through to the RFC 2617
+    /// three-field answer, which such a server refuses. Refuse at parse.
+    func testQopWithoutAuthRefuses() {
+        for qop in ["auth-int", "auth-conf", "auth-int, auth-conf"] {
+            XCTAssertThrowsError(try DigestChallenge(header:
+                "Digest realm=\"r\", nonce=\"n\", qop=\"\(qop)\""), qop) { error in
+                XCTAssertEqual(error as? DigestError, .unsupportedQop(qop))
+            }
+        }
+    }
+
+    /// `auth` anywhere in the offered list is answerable, whatever else
+    /// the list names -- and the answer is the qop="auth" six-field form,
+    /// with the response pinned by an external hashlib derivation (the
+    /// script beside this suite's vectors, 3.4.1 order):
+    /// md5(md5("Mufasa:realm:pw") : N : 00000001 : C : auth : md5("GET:/y"))
+    /// = c1efb5ecb49bda71dc26eeb373f0a07e.
+    func testQopWithAuthAmongOthersSigns() throws {
+        let challenge = try DigestChallenge(header:
+            "Digest realm=\"realm\", nonce=\"N\", qop=\"auth-int, auth\", algorithm=MD5")
+        XCTAssertEqual(challenge.qop, ["auth-int", "auth"])
+        var authorizer = DigestAuthorizer(challenge: challenge)
+        let header = authorizer.header(method: "GET", uri: "/y",
+                                       username: "Mufasa", password: "pw", cnonce: "C")
+        XCTAssertTrue(header.contains("qop=auth"), header)
+        XCTAssertTrue(header.contains("response=\"c1efb5ecb49bda71dc26eeb373f0a07e\""), header)
+    }
+
+    /// An ABSENT qop still selects the RFC 2617 three-field form: no qop,
+    /// no nc, no cnonce on the wire, and the response is the 2617 formula,
+    /// pinned externally: md5(md5("u:r:p") : n : md5("GET:/x"))
+    /// = 3042aef13752cb1d63f6787a080ffdfc.
+    func testAbsentQopKeepsRFC2617Form() throws {
+        let challenge = try DigestChallenge(header: "Digest realm=\"r\", nonce=\"n\"")
+        XCTAssertTrue(challenge.qop.isEmpty)
+        var authorizer = DigestAuthorizer(challenge: challenge)
+        let header = authorizer.header(method: "GET", uri: "/x",
+                                       username: "u", password: "p")
+        XCTAssertFalse(header.contains("qop="), header)
+        XCTAssertFalse(header.contains("nc="), header)
+        XCTAssertFalse(header.contains("cnonce="), header)
+        XCTAssertTrue(header.contains("response=\"3042aef13752cb1d63f6787a080ffdfc\""), header)
+    }
+
     // MARK: - nc tracking
 
     func testNcIncrements() throws {
