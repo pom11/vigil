@@ -24,7 +24,10 @@ let package = Package(
                 .product(name: "TOML", package: "swift-toml"),
             ]
         ),
-        .target(name: "VigilHikvision"),
+        // The driver implements VigilCore.DeviceDriver and reads VigilCore's
+        // DeviceConfig + DeviceHTTPClient, so the dependency is load-bearing.
+        // It stays one-directional: VigilCore never names a vendor.
+        .target(name: "VigilHikvision", dependencies: ["VigilCore"]),
         .target(name: "VigilAxis"),
         .target(name: "VigilStream"),
         .target(name: "VigilDecode"),
@@ -48,7 +51,7 @@ let package = Package(
         ),
         .testTarget(
             name: "VigilHikvisionTests",
-            dependencies: ["VigilHikvision"]
+            dependencies: ["VigilHikvision", "VigilCore", "VigilTestKit"]
         ),
         .testTarget(
             name: "VigilTestKitTests",
