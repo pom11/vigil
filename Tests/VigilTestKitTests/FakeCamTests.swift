@@ -242,6 +242,109 @@ final class FakeCamTests: XCTestCase {
         XCTAssertEqual(vector(.sha256),
                        "753927fa0e85d155564e2e272a28d1802ca10daf4496794697cf8db5856cb6c1")
     }
+
+    // MARK: - One-shot atomicity (Task 1.4b item 5)
+
+    /// Two CONCURRENT requests presenting the SAME valid Authorization
+    /// (two separate connections, two Tasks, fired together): exactly one
+    /// 200 and one 401, and the loser counts as a failed auth -- the
+    /// one-shot nonce rule as a device would apply it. Sequential tests
+    /// cannot express this; concurrency is the point.
+    func testConcurrentSameNonceExactlyOneWinner() async throws {
+        let cam = FakeCam(username: "admin", password: "s3cret")
+        cam.route("GET", "/hello", contentType: "text/plain", body: Data("hi\n".utf8))
+        let url = try await cam.start()
+        defer { cam.stop() }
+        let port = try XCTUnwrap(url.port)
+
+        let challenge = try challengeOf(
+            try rawExchange(port: port, requestLine: "GET /hello HTTP/1.1"))
+        let auth = try authorizationHeader(challenge: challenge, method: "GET",
+                                           uri: "/hello", username: "admin", pw: "s3cret")
+
+        async let r1 = Task.detached { try? rawExchange(port: port, requestLine: "GET /hello HTTP/1.1",
+                                                        extraHeaders: ["Authorization": auth]) }.value
+        async let r2 = Task.detached { try? rawExchange(port: port, requestLine: "GET /hello HTTP/1.1",
+                                                        extraHeaders: ["Authorization": auth]) }.value
+        let statuses = [try? statusLineOf(await r1), try? statusLineOf(await r2)].compactMap { $0 }
+
+        XCTAssertEqual(statuses.filter { $0 == 200 }.count, 1, "exactly one winner: \(statuses)")
+        XCTAssertEqual(statuses.filter { $0 == 401 }.count, 1, "exactly one refused: \(statuses)")
+        XCTAssertEqual(cam.failedAuthCount, 1, "the loser is a failed auth attempt")
+        XCTAssertEqual(cam.requests.count, 1, "and exactly one request passed")
+    }
+
+    /// The discriminating unit: the CLAIM itself, driven from 16
+    /// concurrent Tasks against a single issued nonce -- exactly one
+    /// true. FakeCam serves connections on a serial queue, so the
+    /// end-to-end path cannot interleave two serve() calls; this seam is
+    /// where "check and removal are one lock section" is actually
+    /// proven, and where the two-section mutation goes red (several
+    /// winners).
+    func testNonceClaimIsAtomicUnderConcurrency() async throws {
+        let cam = FakeCam(username: "admin", password: "s3cret")
+        let url = try await cam.start()
+        defer { cam.stop() }
+        let port = try XCTUnwrap(url.port)
+
+        let challenge = try challengeOf(
+            try rawExchange(port: port, requestLine: "GET /hello HTTP/1.1"))
+        let nonce = try XCTUnwrap(nonceOfChallenge(challenge))
+
+        let claimed = await withTaskGroup(of: Bool.self) { group in
+            for _ in 0..<16 {
+                group.addTask { cam.consumeNonceIfIssued(nonce) }
+            }
+            var wins = 0
+            for await won in group where won { wins += 1 }
+            return wins
+        }
+        XCTAssertEqual(claimed, 1, "exactly one of 16 concurrent claims wins")
+        XCTAssertFalse(cam.consumeNonceIfIssued(nonce), "spent stays spent")
+    }
+
+    /// Task 1.3's ordering, pinned end to end: a WRONG-password attempt
+    /// on a still-valid nonce must not spend it -- the same nonce,
+    /// answered correctly afterwards, still gets its 200.
+    func testWrongPasswordDoesNotSpendValidNonce() async throws {
+        let cam = FakeCam(username: "admin", password: "s3cret")
+        cam.route("GET", "/hello", contentType: "text/plain", body: Data("hi\n".utf8))
+        let url = try await cam.start()
+        defer { cam.stop() }
+        let port = try XCTUnwrap(url.port)
+
+        let challenge = try challengeOf(
+            try rawExchange(port: port, requestLine: "GET /hello HTTP/1.1"))
+        let wrong = try authorizationHeader(challenge: challenge, method: "GET",
+                                            uri: "/hello", username: "admin", pw: "nope")
+        let wrongStatus = try statusLineOf(
+            try rawExchange(port: port, requestLine: "GET /hello HTTP/1.1",
+                            extraHeaders: ["Authorization": wrong]))
+        XCTAssertEqual(wrongStatus, 401)
+        XCTAssertEqual(cam.failedAuthCount, 1)
+
+        let right = try authorizationHeader(challenge: challenge, method: "GET",
+                                            uri: "/hello", username: "admin", pw: "s3cret")
+        let rightStatus = try statusLineOf(
+            try rawExchange(port: port, requestLine: "GET /hello HTTP/1.1",
+                            extraHeaders: ["Authorization": right]))
+        XCTAssertEqual(rightStatus, 200, "the wrong attempt must not have spent the nonce")
+        XCTAssertEqual(cam.failedAuthCount, 1, "a correct answer is not a failed login")
+    }
+
+    /// Extracts the nonce parameter from a FakeCam challenge header.
+    private func nonceOfChallenge(_ challenge: String) -> String? {
+        guard let range = challenge.range(of: "nonce=\""),
+              let end = challenge[range.upperBound...].firstIndex(of: "\"")
+        else { return nil }
+        return String(challenge[range.upperBound..<end])
+    }
+
+    private func statusLineOf(_ response: String?) throws -> Int {
+        let head = try XCTUnwrap(response?.components(separatedBy: "\r\n").first)
+        let parts = head.split(separator: " ", maxSplits: 2)
+        return try XCTUnwrap(parts.count >= 2 ? Int(parts[1]) : nil)
+    }
 }
 
 // MARK: - Wire helpers
