@@ -255,6 +255,80 @@ final class DeviceHTTPClientTests: XCTestCase {
         XCTAssertFalse(rejected, "our incapacity is not the device rejecting a credential")
     }
 
+    // MARK: - Multiple WWW-Authenticate fields (Task 1.4b item 4)
+
+    /// Two WWW-Authenticate lines on one 401, Basic FIRST, Digest second
+    /// (an Axis shape). The device-side observation is which Authorization
+    /// header arrives: a Digest answer, never a Basic one — and over plain
+    /// HTTP a Basic answer would have been a plaintext credential leak.
+    func testBasicFirstDigestSecondAnswersDigest() async throws {
+        let raw = RawHTTPListener()
+        // The value carries an embedded CRLF + field name: on the wire the
+        // reply is TWO separate WWW-Authenticate field lines, as a real
+        // multi-challenge 401 is.
+        raw.reply(status: 401, headers: ["WWW-Authenticate":
+            "Basic realm=\"vigil-test\"\r\nWWW-Authenticate: Digest realm=\"vigil-test\", nonce=\"n1\", qop=\"auth\", algorithm=MD5"])
+        let port = try await raw.start(tlsIdentity: nil)
+        defer { raw.stop() }
+
+        let secrets = MemorySecretStore()
+        try secrets.setPassword("probe-secret", for: "multi-cam")
+        let client = Self.client(id: "multi-cam", host: "127.0.0.1", port: port,
+                                 tls: false, secrets: secrets, gate: LockoutGuard())
+
+        // The reply is a fixed 401 for every request, so the exchange ends
+        // in credentialRejected once the (unverifiable) answer is refused.
+        // What matters is what LEFT the client.
+        _ = try? await client.get("/probe")
+        let sent = raw.authorizationValues
+        XCTAssertEqual(sent.count, 1, "exactly one Authorization header was ever sent")
+        XCTAssertTrue(sent.first?.hasPrefix("Digest ") == true,
+                      "the answer was Digest, not Basic — got \(sent.first ?? "nil")")
+        XCTAssertTrue(sent.first?.contains("algorithm=MD5") == true, "got \(sent.first ?? "nil")")
+    }
+
+    /// MD5 and SHA-256 Digest lines on one 401, either order: the answer
+    /// carries algorithm=SHA-256, the strongest digest we support.
+    func testMD5AndSHA256TogetherAnswersSHA256() async throws {
+        for order in [0, 1] {
+            let md5 = "Digest realm=\"vigil-test\", nonce=\"n-md5\", qop=\"auth\", algorithm=MD5"
+            let sha = "Digest realm=\"vigil-test\", nonce=\"n-sha\", qop=\"auth\", algorithm=SHA-256"
+            let raw = RawHTTPListener()
+            let joined = (order == 0 ? md5 : sha) + "\r\nWWW-Authenticate: " + (order == 0 ? sha : md5)
+            raw.reply(status: 401, headers: ["WWW-Authenticate": joined])
+            let port = try await raw.start(tlsIdentity: nil)
+            defer { raw.stop() }
+
+            let secrets = MemorySecretStore()
+            try secrets.setPassword("probe-secret", for: "strong-cam")
+            let client = Self.client(id: "strong-cam", host: "127.0.0.1", port: port,
+                                     tls: false, secrets: secrets, gate: LockoutGuard())
+            _ = try? await client.get("/probe")   // fixed 401 reply; ends rejected
+            let sent = raw.authorizationValues
+            XCTAssertEqual(sent.count, 1, "order \(order)")
+            XCTAssertTrue(sent.first?.contains("algorithm=SHA-256") == true,
+                          "order \(order): got \(sent.first ?? "nil")")
+            XCTAssertTrue(sent.first?.contains("nonce=\"n-sha\"") == true,
+                          "order \(order): the SHA-256 challenge's own nonce answers")
+        }
+    }
+
+    /// The splitter's safety property: a parameter VALUE that is the
+    /// scheme word, or carries commas, is quoted and therefore not a
+    /// boundary. Only an unquoted scheme token after a comma splits.
+    func testSplitChallengeSegmentsIsQuoteAware() {
+        let joined = "Digest realm=\"Digest, trap\", nonce=\"n\", algorithm=MD5, Basic realm=\"b\""
+        let parts = DeviceHTTPClient.splitChallengeSegments(joined)
+        XCTAssertEqual(parts, [
+            "Digest realm=\"Digest, trap\", nonce=\"n\", algorithm=MD5",
+            "Basic realm=\"b\"",
+        ])
+        // One challenge, many parameter commas: one segment, untouched.
+        XCTAssertEqual(DeviceHTTPClient.splitChallengeSegments(
+            "Digest realm=\"r\", nonce=\"n\", qop=\"auth\", algorithm=MD5"),
+            ["Digest realm=\"r\", nonce=\"n\", qop=\"auth\", algorithm=MD5"])
+    }
+
     // MARK: - Timeout (measured)
 
     /// 192.0.2.1:9 is TEST-NET-1 (RFC 5737), the planned black-hole
@@ -484,6 +558,7 @@ final class RawHTTPListener: @unchecked Sendable {
     private nonisolated(unsafe) var replyHeaders: [String: String] = [:]
     private nonisolated(unsafe) var _requestCount = 0
     private nonisolated(unsafe) var _sawAuthorization = false
+    private nonisolated(unsafe) var _authorizationValues: [String] = []
     nonisolated(unsafe) var arrivals: [String] = []   // debug: first line + auth flag
 
     func reply(status: Int, headers: [String: String]) {
@@ -501,6 +576,14 @@ final class RawHTTPListener: @unchecked Sendable {
     var sawAuthorizationHeader: Bool {
         stateLock.lock(); defer { stateLock.unlock() }
         return _sawAuthorization
+    }
+
+    /// The full Authorization header value of every request that arrived,
+    /// in arrival order -- so "which scheme did the client ANSWER with" is
+    /// a device-side observation, not a client-side log.
+    var authorizationValues: [String] {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return _authorizationValues
     }
 
     /// Loopback TCP (optionally TLS), ephemeral port; resolves once on
@@ -605,6 +688,9 @@ final class RawHTTPListener: @unchecked Sendable {
         let firstLine = head.split(separator: "\r\n").first.map(String.init) ?? "?"
         let hasAuth = head.lowercased().contains("\r\nauthorization:")
         if hasAuth { _sawAuthorization = true }
+        if let range = head.range(of: "Authorization: ", options: .caseInsensitive) {
+            _authorizationValues.append(String(head[range.upperBound...]))
+        }
         arrivals.append("\(firstLine) auth=\(hasAuth)")
         stateLock.unlock()
     }
