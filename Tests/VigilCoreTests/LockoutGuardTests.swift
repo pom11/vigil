@@ -71,21 +71,18 @@ private enum ProofChild {
         }
 
         // Give a guard that FAILED to survive a window to actually reach
-        // the camera: a second bad answer would bump the device counter.
+        // the camera: a second bad answer would bump THIS child's own
+        // FakeCam counter. Each child runs its own fresh FakeCam, so the
+        // expected local count is the number of arrivals this child may
+        // legally cause: phase "mark" = 1 (the attempt it must spend),
+        // phase "check" = 0 (any arrival at all = the guard leaked).
         try? await Task.sleep(for: .seconds(2))
         let failures = cam.failedAuthCount
         FileHandle.standardError.write(Data(
             "proof phase=\(phase) outcome=\(outcome) failedAuth=\(failures)\n".utf8))
 
-        if phase == "mark" {
-            // Process 1: the wrong password must have cost exactly one
-            // attempt, and the guard must hold it.
-            return (outcome == "rejected" && failures == 1) ? 0 : 90
-        }
-        // Process 2: fresh process, fresh guard, SAME file. The only
-        // acceptable reality is a guard-refused call with the device-side
-        // counter frozen at 1 — no socket, no second attempt.
-        return (outcome == "rejected" && failures == 1) ? 0 : 91
+        let expectedFailures = (phase == "mark") ? 1 : 0
+        return (outcome == "rejected" && failures == expectedFailures) ? 0 : 91
     }
 }
 
@@ -302,8 +299,13 @@ final class LockoutGuardTests: XCTestCase {
 
     private func runProofPhase(phase: String, configPath: String,
                                port: UInt16) throws -> ProofPhase {
+        // Resolved at runtime, not hardcoded: this host's xctest lives in
+        // the active Xcode (the CommandLine-tools path /usr/bin/xctest
+        // does not exist here — measured, rc=4 "file doesn't exist").
+        let devDir = ProcessInfo.processInfo.environment["DEVELOPER_DIR"]
+            ?? "/Applications/Xcode.app/Contents/Developer"
         let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/xctest")
+        proc.executableURL = URL(fileURLWithPath: devDir + "/usr/bin/xctest")
         // Filtered to this class so a child that somehow reached XCTest
         // proper runs nothing but these cases. Empty parent-style argv and
         // a minimal env: inherited args/config files make the child die
