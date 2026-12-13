@@ -191,6 +191,40 @@ final class DeviceHTTPClientTests: XCTestCase {
         XCTAssertFalse(rejected, "a policy refusal is not a credential rejection")
     }
 
+    // MARK: - Unsupported algorithm (Task 1.4b item 1)
+
+    /// A Digest challenge naming SHA-512-256 is OUR incapacity, not a
+    /// device event: the client throws `DigestError.unsupportedAlgorithm`
+    /// with nothing answered — only the plain first bite arrives
+    /// (unauthenticated, so it can carry no credential), no Authorization
+    /// header is ever written, and the lockout guard stays clean.
+    func testUnsupportedAlgorithmRefusesWithNothingSent() async throws {
+        let raw = RawHTTPListener()
+        raw.reply(status: 401, headers: ["WWW-Authenticate":
+            "Digest realm=\"vigil-test\", nonce=\"n1\", qop=\"auth\", algorithm=SHA-512-256"])
+        let port = try await raw.start(tlsIdentity: nil)
+        defer { raw.stop() }
+
+        let secrets = MemorySecretStore()
+        try secrets.setPassword("probe-secret", for: "alg-cam")
+        let gate = LockoutGuard()
+        let client = Self.client(id: "alg-cam", host: "127.0.0.1", port: port,
+                                 tls: false, secrets: secrets, gate: gate)
+
+        do {
+            _ = try await client.get("/probe")
+            XCTFail("an algorithm we cannot compute must be refused, not answered")
+        } catch let error as DigestError {
+            XCTAssertEqual(error, .unsupportedAlgorithm("SHA-512-256"))
+        }
+        XCTAssertEqual(raw.requestCount, 1,
+                       "exactly the plain first bite arrived: no credential-bearing second request was made")
+        XCTAssertFalse(raw.sawAuthorizationHeader,
+                       "the refusal left no Authorization on the wire")
+        let rejected = await gate.isRejected("alg-cam")
+        XCTAssertFalse(rejected, "our incapacity is not the device rejecting a credential")
+    }
+
     // MARK: - Timeout (measured)
 
     /// 192.0.2.1:9 is TEST-NET-1 (RFC 5737), the planned black-hole

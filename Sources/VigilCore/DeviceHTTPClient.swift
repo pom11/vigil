@@ -216,11 +216,19 @@ public final class DeviceHTTPClient: Sendable {
     /// Parse the 401's challenges. Answerable = a Digest challenge that
     /// parses. Basic over plain HTTP is a policy refusal (no credential
     /// has been sent yet, so the device is not marked rejected); any
-    /// other unanswerable 401 surfaces as http(401).
+    /// other unanswerable 401 surfaces as http(401). An
+    /// `unsupportedAlgorithm` travels up untouched: it is our incapacity,
+    /// not a device event, and this device must stay un-marked because no
+    /// Authorization header is ever sent past this point.
     private func digestChallenge(from response: HTTPURLResponse) throws -> DigestChallenge {
         let header = response.value(forHTTPHeaderField: "WWW-Authenticate")
-        if let header, let challenge = try? DigestChallenge(header: header) {
-            return challenge
+        if let header {
+            do {
+                return try DigestChallenge(header: header)
+            } catch DigestError.malformedChallenge {
+                // fall through: a garbage Digest header is treated as
+                // "no Digest offered", same as before
+            }
         }
         if header?
             .split(separator: ",")

@@ -158,6 +158,44 @@ final class DigestTests: XCTestCase {
         }
     }
 
+    // MARK: - algorithm token matching (Task 1.4b item 1)
+
+    /// Case- and hyphen-variants of the four published tokens name an
+    /// algorithm we CAN compute: they must resolve, not fall to MD5.
+    func testAlgorithmCaseAndHyphenVariantsResolve() throws {
+        let cases: [(String, DigestAlgorithm)] = [
+            ("MD5", .md5), ("md5", .md5),
+            ("SHA-256", .sha256), ("sha-256", .sha256), ("SHA256", .sha256),
+            ("MD5-sess", .md5Sess), ("md5-sess", .md5Sess), ("MD5SESS", .md5Sess),
+            ("SHA-256-sess", .sha256Sess), ("sha256-sess", .sha256Sess),
+            ("Sha256-Sess", .sha256Sess),
+        ]
+        for (token, expected) in cases {
+            let challenge = try DigestChallenge(header:
+                "Digest realm=\"r\", nonce=\"n\", algorithm=\(token)")
+            XCTAssertEqual(challenge.algorithm, expected, "token \(token)")
+        }
+    }
+
+    /// A token that names a digest we cannot compute -- a genuine RFC 8959
+    /// `SHA-512-256`, an invented name, or the empty token -- refuses to
+    /// parse as `.unsupportedAlgorithm(token)`, never silently as MD5.
+    func testUnknownAlgorithmThrowsUnsupportedAlgorithm() {
+        for token in ["SHA-512-256", "SHA-1", "bcrypt", ""] {
+            XCTAssertThrowsError(try DigestChallenge(header:
+                "Digest realm=\"r\", nonce=\"n\", algorithm=\(token)"), "token \(token.debugDescription)") { error in
+                XCTAssertEqual(error as? DigestError, .unsupportedAlgorithm(token))
+            }
+        }
+    }
+
+    /// An ABSENT algorithm parameter still means MD5 (RFC 7616 3.3) --
+    /// the default survives exactly as far as the spec carries it.
+    func testAbsentAlgorithmStillMeansMD5() throws {
+        let challenge = try DigestChallenge(header: "Digest realm=\"r\", nonce=\"n\"")
+        XCTAssertEqual(challenge.algorithm, .md5)
+    }
+
     // MARK: - nc tracking
 
     func testNcIncrements() throws {
