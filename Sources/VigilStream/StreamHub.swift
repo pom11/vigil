@@ -58,6 +58,9 @@ final class SessionState: @unchecked Sendable {
         set { lock.lock(); closeSource = newValue; lock.unlock() }
     }
 
+    /// One connect SUCCEEDED: counted as a connect, and only ever called
+    /// from the no-throw connect path, so the counter keeps the one
+    /// meaning — connects that reached the transport and opened.
     func recordConnect() {
         lock.lock(); connects += 1; state = .connected; lock.unlock()
     }
@@ -149,8 +152,11 @@ public actor StreamHub {
     /// Returns once the first connect has SUCCEEDED (or throws): a
     /// "connected" handle is something the caller can trust, not an
     /// optimistic object that might still turn out to be a refused socket.
-    /// Reconnects after that first success are the hub's business and
-    /// never surface here.
+    /// A transient connect failure keeps this waiting while the hub
+    /// retries on the backoff curve — a later success answers it, and a
+    /// terminal trip (refusal, guard, `stopAll`) throws it. Reconnects
+    /// after that first success are the hub's business and never surface
+    /// here.
     ///
     /// Throws `DeviceError.credentialRejected` — the CLI's error, same as
     /// every HTTP path — when the guard already holds a rejection, BEFORE a
@@ -326,14 +332,22 @@ public actor StreamHub {
                 // Rejected earlier by THIS hub, a sibling session, the CLI,
                 // or a previous process's file. Either way the credential
                 // is barred from the wire and no connect happens.
-                if attempt == 0 {
-                    settled.fail(DeviceError.credentialRejected(deviceId: deviceID))
-                } else {
-                    state.setState(.failed)
-                    state.noteError("guard holds a rejection for '\(deviceID)'")
-                }
+                //
+                // If a connect already answered `start()` earlier, the
+                // first-wins box makes `fail` a no-op and this is just the
+                // session's end. If NOTHING has ever connected — the first
+                // pass, or a transient-failure chain that never got a
+                // connect — a waiting `start()` gets the honest answer.
+                state.setState(.failed)
+                state.noteError("guard holds a rejection for '\(deviceID)'")
+                settled.fail(DeviceError.credentialRejected(deviceId: deviceID))
                 break
             }
+
+            // 1-based ordinal of the connect about to be made: the number
+            // the backoff curve uses for the wait AFTER this attempt,
+            // whether it succeeds (feed later dies) or fails at connect.
+            attempt += 1
 
             // ---- fresh source per attempt; the previous one is closed ----
             let source = makeSource()
@@ -372,12 +386,24 @@ public actor StreamHub {
                 // is unreachable / reset / garbled. No guard write — a
                 // refused route is NOT evidence against the credential
                 // (the RTSPProbe rule: our incapacity is never a device
-                // event). Backoff and retry, for as long as anyone is
-                // watching.
+                // event). And NOTHING connected: `recordConnect` and
+                // `succeedOnce` below mean "connected", so they must not
+                // run — a success handle from this path would be exactly
+                // the optimistic object `start()` promises it is not, and
+                // a still-pending `start()` stays pending, answered only
+                // by a later connect that truly opens. Backoff and retry,
+                // for as long as anyone is watching — the guard gate at
+                // the loop top covers the next attempt too.
                 state.noteError(String(describing: error))
+                await close()
+                state.sourceClosable = nil
+                if Task.isCancelled { break }
+                state.recordBackoff()
+                await sleep(StreamBackoff.seconds(attempt: attempt))
+                continue
             }
+            // Reached ONLY by a connect that did not throw:
             state.recordConnect()
-            attempt += 1
             settled.succeedOnce()   // first successful connect answers start()
 
             // ---- feed phase: drive this attempt's iterator ----
@@ -430,6 +456,14 @@ public actor StreamHub {
         if let close = state.sourceClosable {
             await close()   // an attempt still open at exit (cancel raced a connect)
         }
+        // A loop that exits with the first connect never answered — a
+        // `stopAll` or a guard trip DURING a transient-failure chain —
+        // hands the waiting `start()` an error, not a forever-suspended
+        // continuation. First-wins: after a real first success, or after
+        // a terminal `fail` above, this changes nothing.
+        settled.fail(StreamError.sourceDied(
+            deviceId: deviceID,
+            reason: "session ended before the first connect succeeded"))
     }
 }
 
