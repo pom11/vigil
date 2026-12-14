@@ -22,6 +22,6 @@ struct VigilCommand: AsyncParsableCommand {
         commandName: "vigil",
         abstract: "Local-first viewer for Hikvision and Axis cameras and recorders.",
         version: "vigil \(Vigil.version)",
-        subcommands: [Device.self, Snap.self, Doctor.self]
+        subcommands: [Device.self, Snap.self, Doctor.self, Discover.self]
     )
 }
