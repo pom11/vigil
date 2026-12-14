@@ -92,6 +92,11 @@ let package = Package(
             dependencies: ["VigilStream", "VigilCore", "VigilTestKit"]
         ),
         .testTarget(
+            name: "VigilDecodeTests",
+            dependencies: ["VigilDecode", "VigilCore",
+                           .product(name: "IPCamKit", package: "IPCamKit")]
+        ),
+        .testTarget(
             name: "VigilTestKitTests",
             dependencies: ["VigilTestKit"]
         ),
