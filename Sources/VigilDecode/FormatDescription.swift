@@ -99,46 +99,57 @@ public enum SDPParameterSets {
             }
         }
 
-        // One flat allocation, then pointer/size pairs into it: the C API
-        // takes parallel arrays it reads synchronously, and holding a
-        // pointer per Data across a closure boundary is the unsafe way to
-        // the same call.
-        let total = parameterSets.reduce(0) { $0 + $1.count }
-        let storage = UnsafeMutableRawBufferPointer.allocate(byteCount: max(total, 1),
-                                                             alignment: MemoryLayout<UInt8>.alignment)
-        defer { storage.deallocate() }
+        // One allocation per set, filled at its own base. (A single shared
+        // buffer looks cheaper, but `copyBytes(from:)` writes from a
+        // buffer's start, not an appended cursor — a shared buffer here
+        // silently overlaps the sets and CoreMedia rightly refuses the
+        // mangled SPS. Verified against
+        // CMVideoFormatDescriptionCreateFromH264ParameterSets.)
+        let count = parameterSets.count
         var pointers: [UnsafePointer<UInt8>] = []
-        var sizes: [Int] = []
-        pointers.reserveCapacity(parameterSets.count)
-        sizes.reserveCapacity(parameterSets.count)
-        var written = 0
-        for set in parameterSets {
-            storage.copyBytes(from: set)
-            pointers.append((storage.baseAddress! + written).assumingMemoryBound(to: UInt8.self))
-            sizes.append(set.count)
-            written += set.count
+        pointers.reserveCapacity(count)
+        let storages = parameterSets.map { set -> UnsafeMutableRawPointer in
+            let storage = UnsafeMutableRawPointer.allocate(
+                byteCount: max(set.count, 1), alignment: MemoryLayout<UInt8>.alignment)
+            set.withUnsafeBytes { raw in
+                storage.copyMemory(from: raw.baseAddress!, byteCount: set.count)
+            }
+            pointers.append(storage.assumingMemoryBound(to: UInt8.self))
+            return storage
         }
+        defer {
+            for storage in storages { storage.deallocate() }
+        }
+        var sizes = parameterSets.map(\.count)
 
         var description: CMVideoFormatDescription?
         let status: OSStatus
         switch codec {
         case .h264:
-            status = CMVideoFormatDescriptionCreateFromH264ParameterSets(
-                allocator: nil,
-                parameterSetCount: pointers.count,
-                parameterSetPointers: pointers,
-                parameterSetSizes: sizes,
-                nalUnitHeaderLength: 4,
-                formatDescriptionOut: &description)
+            status = pointers.withUnsafeMutableBufferPointer { pointerArray in
+                sizes.withUnsafeMutableBufferPointer { sizeArray in
+                    CMVideoFormatDescriptionCreateFromH264ParameterSets(
+                        allocator: nil,
+                        parameterSetCount: count,
+                        parameterSetPointers: pointerArray.baseAddress!,
+                        parameterSetSizes: sizeArray.baseAddress!,
+                        nalUnitHeaderLength: 4,
+                        formatDescriptionOut: &description)
+                }
+            }
         case .h265:
-            status = CMVideoFormatDescriptionCreateFromHEVCParameterSets(
-                allocator: nil,
-                parameterSetCount: pointers.count,
-                parameterSetPointers: pointers,
-                parameterSetSizes: sizes,
-                nalUnitHeaderLength: 4,
-                extensions: nil,
-                formatDescriptionOut: &description)
+            status = pointers.withUnsafeMutableBufferPointer { pointerArray in
+                sizes.withUnsafeMutableBufferPointer { sizeArray in
+                    CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+                        allocator: nil,
+                        parameterSetCount: count,
+                        parameterSetPointers: pointerArray.baseAddress!,
+                        parameterSetSizes: sizeArray.baseAddress!,
+                        nalUnitHeaderLength: 4,
+                        extensions: nil,
+                        formatDescriptionOut: &description)
+                }
+            }
         }
         guard status == noErr, let description else {
             throw DecodeError.formatDescription(status)

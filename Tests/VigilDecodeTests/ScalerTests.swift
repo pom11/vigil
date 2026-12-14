@@ -15,7 +15,9 @@ final class ScalerTests: XCTestCase {
         XCTAssertEqual(CVPixelBufferGetHeight(tile), 180)
         XCTAssertEqual(CVPixelBufferGetPixelFormatType(tile),
                        VideoDecoder.outputPixelFormat)
+        CVPixelBufferLockBaseAddress(tile, .readOnly)
         XCTAssertNotNil(CVPixelBufferGetBaseAddress(tile))
+        CVPixelBufferUnlockBaseAddress(tile, .readOnly)
         XCTAssertGreaterThan(CVPixelBufferGetBytesPerRow(tile), 0)
     }
 

@@ -193,8 +193,9 @@ enum EncodeHarness {
     static func notSync(_ sampleBuffer: CMSampleBuffer) -> Bool {
         guard let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer,
                                                                         createIfNecessary: false)
-                as? [[String: Any]] else { return true }
-        return attachments.first?[kCMSampleAttachmentKey_NotSync as String] as? Bool ?? true
+                as? [[String: Any]] else { return false }
+        // The key is absent on a sync sample — absent means sync.
+        return attachments.first?[kCMSampleAttachmentKey_NotSync as String] as? Bool ?? false
     }
 
     /// Collector box for the output callback: appended from whichever

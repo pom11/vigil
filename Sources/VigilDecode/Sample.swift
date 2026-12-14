@@ -122,14 +122,14 @@ public enum NALUnits {
             throw DecodeError.malformedAnnexB
         }
         for (position, start) in starts.enumerated() {
-            let end = position + 1 < starts.count
-                ? starts[position + 1] - 3 - trailingZeroCount(bytes, upTo: starts[position + 1] - 3)
-                : n
+            // Run to the next start code; the zeros directly before a
+            // start code, and the zeros at the very end, are
+            // emulation-prevention padding an encoder leaves behind —
+            // trimmed, never trusted.
+            let rawEnd = position + 1 < starts.count ? starts[position + 1] - 3 : n
+            let end = rawEnd - trailingZeroCount(bytes, upTo: rawEnd)
             guard end > start else { throw DecodeError.malformedAnnexB }
             let nal = bytes[bytes.startIndex + start ..< bytes.startIndex + end]
-            // A NAL is at least its header byte, and the next field may
-            // legitimately be a fresh 4-byte start code whose first zero
-            // sits inside the range above — re-trim, never trust.
             guard nal.count >= 1 else { throw DecodeError.malformedAnnexB }
             nalus.append(Data(nal))
         }

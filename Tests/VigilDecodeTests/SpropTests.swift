@@ -30,7 +30,7 @@ final class SpropTests: XCTestCase {
     }
 
     func testParseRefusesAnEmptyField() throws {
-        XCTAssertThrowsErrorSpecific(try SDPParameterSets.parse("AAA,")) { error in
+        XCTAssertThrowsErrorSpecific(try SDPParameterSets.parse("AAAA,")) { error in
             XCTAssertEqual(error as? DecodeError, .spropEmptyParameterSet(field: 1))
         }
     }

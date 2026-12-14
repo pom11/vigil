@@ -25,9 +25,13 @@ final class RoundTripTests: XCTestCase {
         XCTAssertEqual(CVPixelBufferGetHeight(buffer), height, "\(context) height")
         XCTAssertGreaterThan(CVPixelBufferGetBytesPerRow(buffer), 0,
                              "\(context) bytesPerRow")
-        XCTAssertNotNil(CVPixelBufferGetBaseAddress(buffer), "\(context) base address")
         XCTAssertEqual(CVPixelBufferGetPixelFormatType(buffer),
                        VideoDecoder.outputPixelFormat, "\(context) pixel format")
+        // IOSurface-backed buffers report no base address until locked —
+        // the lock-then-read is the honest check, not an assumption.
+        CVPixelBufferLockBaseAddress(buffer, .readOnly)
+        XCTAssertNotNil(CVPixelBufferGetBaseAddress(buffer), "\(context) base address")
+        CVPixelBufferUnlockBaseAddress(buffer, .readOnly)
     }
 
     func testH264RealGOPDecodesEveryFrame() throws {
