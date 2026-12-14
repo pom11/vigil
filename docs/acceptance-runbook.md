@@ -4,6 +4,11 @@ Task 1.13. Run by the operator, on the lab network, against the real devices.
 No automated test substitutes for this document: FakeCam and the local test
 stream are development-only and never pass a phase gate.
 
+The lab devices are **already configured** — their entries live in
+`~/Library/Application Support/vigil/vigil.toml` and their secrets in the
+Keychain service `io.github.pom11.vigil`. This runbook reads and exercises
+what is configured; it never re-adds a configured device.
+
 Companion: `docs/acceptance.md` records the masked results (created when the
 first run completes). This runbook only tells you what to type and what pass
 looks like.
@@ -16,11 +21,17 @@ looks like.
 
   Run it as `.build/release/vigil`. **Never install** a vigil binary as an app,
   cask, or into `/usr/local` on the test machine.
-- Everything below assumes the default config location
+- Commands below use the default config location
   (`~/Library/Application Support/vigil/vigil.toml`) and the Keychain service
-  `io.github.pom11.vigil`. To keep the lab run fully separate, you may set
-  `VIGIL_CONFIG=/tmp/vigil-acceptance/vigil.toml` for every command — then the
-  lockout state file lives beside that config too.
+  `io.github.pom11.vigil`. You may set
+  `VIGIL_CONFIG=/tmp/vigil-acceptance/vigil.toml` for every command — the
+  lockout state file then lives beside that config too. **But `VIGIL_CONFIG`
+  isolates only the TOML file:** the Keychain service is one global namespace
+  and the account name is the device id. An id that is new to your synthetic
+  config still collides with a real device over the Keychain. Before any
+  `device add` anywhere in this runbook, check the id against
+  `vigil device ls`; give the step 6 drill id a unique prefix such as
+  `accept-<date>-drill`.
 - Type device addresses at the prompt or paste from your own manager; never
   copy an address out of this document, and never write a real address,
   serial, or username into any committed file. Examples here use TEST-NET
@@ -36,13 +47,24 @@ looks like.
    outside vigil either; a re-typed password at a device's own web UI spends
    the same budget. If a password is wrong, stop and fix the password before
    the next command.
-2. **Passwords never touch argv.** Either pipe them on stdin with
-   `--password-stdin`, or let `device add` prompt you on a terminal. A
-   password in a command line lands in shell history.
-3. **This phase is read-only toward devices.** `probe`, `snap`, `doctor`,
+2. **Passwords never touch argv, never reach shell history.** The preferred
+   route is the `device add` prompt: run the command **without**
+   `--password-stdin` and vigil asks on the terminal with echo off (question
+   on stderr, one read, nothing written to config). If you must pipe, keep the
+   value out of history:
+
+       read -rs P; printf '%s\n' "$P" | .build/release/vigil device add … \
+         --password-stdin; unset P
+
+3. **Never re-add a configured device.** A successful `device add` for an id
+   writes that id's Keychain item and clears the id's stored rejection —
+   re-adding a working device silently rewrites its secret and zeroes its
+   lockout budget. The only carve-out is a first pin of an https device
+   (step 4), which this runbook flags at the point of use.
+4. **This phase is read-only toward devices.** `probe`, `snap`, `doctor`,
    `discover` and `ls` only read. There is no write command to be careless
    with, and no PTZ anywhere in the CLI.
-4. **`vigil device unlock <id>` clears only the local guard**, after you have
+5. **`vigil device unlock <id>` clears only the local guard**, after you have
    confirmed on the device that the account is not (or is again not) locked.
    It never resends anything by itself.
 
@@ -54,24 +76,30 @@ gaps. It exercises the paths where a bug would be worst (derived channel
 numbers, honest `unknown` rows). The two devices with HTTP APIs (the
 Hikvision camera and the Axis camera) come after.
 
-## Step 1 — add the RTSP-only NVR
+## Step 1 — read the configured baseline
 
-    printf '%s\n' '<operator types the password>' | \
-      .build/release/vigil device add nvr --vendor hikvision \
-        --host <nvr-address> --no-http --user <user> --password-stdin
+    .build/release/vigil device ls
+    .build/release/vigil doctor
 
 Pass:
 
-- rc `0`; a one-line confirmation naming the device id.
-- `grep -c -i 'password\|passwd\|secret\|token' "$HOME/Library/Application Support/vigil/vigil.toml"` → `0`
-  (with `VIGIL_CONFIG` set, grep that file instead). The config holds **no
-  password key at all** — not empty, not a placeholder.
-- One Keychain item was created for the device (service
-  `io.github.pom11.vigil`, account = the device id).
+- `device ls` lists the lab set: the RTSP-only NVR (RTSP port, no HTTP port
+  column value) and the two HTTP-API devices. **If any lab device is missing
+  or the list is wrong, STOP** — the baseline is not what the plan assumes.
+  Do not repair it with `device add` (rule 3).
+- No secret material anywhere near the config:
 
-    .build/release/vigil device ls
+      grep -c -i 'password\|passwd\|secret\|token' "$HOME/Library/Application Support/vigil/vigil.toml"
 
-Pass: `nvr` listed, RTSP port, no HTTP port column value.
+  → `0` (with `VIGIL_CONFIG` set, grep that file instead). The config holds
+  **no password key at all** — not empty, not a placeholder.
+- Keychain: one item per device id, service `io.github.pom11.vigil`, account =
+  device id. Count them only (Keychain Access.app, or
+  `security dump-keychain | grep -c io.github.pom11.vigil` prints one number);
+  never copy item contents anywhere.
+- The `doctor` run is the same fleet-wide baseline detailed in step 5 — run
+  it once here as the "before" record, and once at step 5 as the formal
+  check. Identical output between the two is itself evidence.
 
 ## Step 2 — probe the NVR (the gap-tolerant path)
 
@@ -109,15 +137,7 @@ password prompt, or an auth entry in the device log as gate failures.
 
 ## Step 4 — the two HTTP-API devices
 
-For the Hikvision camera and the Axis camera, in either order:
-
-    printf '%s\n' '<operator types the password>' | \
-      .build/release/vigil device add <id> --vendor <hikvision|axis> \
-        --host <address> --http-port <api-port> --user <user> --password-stdin
-    # https devices only: add  --tls  and a first probe will print the
-    # served certificate fingerprint and name the --pin line; re-add with
-    # --pin <that 64-hex fingerprint>. No connection is made to an unpinned
-    # https device — that refusal is the designed behavior, not a bug.
+Both are configured already (step 1). For each, in either order:
 
     .build/release/vigil device probe <id>
     .build/release/vigil snap <id> -o /tmp/acc-<id>-main.jpg
@@ -126,17 +146,23 @@ For the Hikvision camera and the Axis camera, in either order:
 Pass, per device:
 
 - `probe`: rc `0`, identity fields (vendor's model/serial/firmware) match
-  what the device's own admin page says; channel list complete.
+  what the device's own management page says; channel list complete.
 - `snap` main: rc `0`, a real JPEG at the path, the path echoed on stdout,
   and the image is the **right camera at the right channel** — with the
   Axis device, remember channels are 1-based and profiles are synthesized:
   a snapshot of the wrong view is a finding even though rc is `0`.
 - `snap --profile sub`: rc `0`, a visibly lower-resolution JPEG of the same
   view.
+- **https-only carve-out to rule 3:** an https device added without a pin
+  exits `5` and prints the served fingerprint with a named
+  `vigil device add <id> … --pin <64-hex>` line. That single re-add — same
+  identity plus `--pin`, password typed at the prompt — is the only
+  permitted re-add of a configured id. Record that it rewrote the id's
+  Keychain item and reset its guard.
 - Exit codes you may legitimately see and what they mean:
   `2` usage/config problem (fix the command), `3` device unreachable
   (network/power), `4` credential refused once — **stop, see rule 1**,
-  `5` certificate not yet pinned (add the `--pin`).
+  `5` certificate not yet pinned (the carve-out above).
 
 ## Step 5 — the whole fleet through doctor
 
@@ -150,7 +176,7 @@ its own summary. How to read each check:
 |---|---|---|
 | `reachable` | one identity request answered? | `ok` on the two HTTP devices; `unknown` ("no HTTP API configured") on the NVR — that is the config telling the truth, not a fault |
 | `auth` | does the stored credential authenticate, asked **once**? | `ok`; a `fail`/`403` means the device refused — stop, rule 1 |
-| `admin_user` | is the configured user an admin on the device? | `ok` or `warn`/`unknown` are all acceptable facts; a refusal is never reported as `fail` |
+| `admin_user` | is the configured user an administrator on the device? | `ok`, `warn` and `unknown` are all acceptable facts; a refusal is never reported as `fail` |
 | `tls` | is an https device pinned to the served certificate? | a **`warn` naming plain HTTP as the unencrypted-digest risk is the expected, correct row** for the lab's http devices — it is a standing fact with a named fix, not a fault; `ok` only appears for https + matching pin; on the NVR the no-HTTP-to-pin `warn` is the honest config answer |
 | `substream` | does the sub stream URL answer? | `ok` on HTTP devices via the snapshot path; on the NVR this is the one real check made, over RTSP — expect `ok` |
 | `clock_skew` | device `Date` header vs your clock | `ok` within tolerance; `warn` with a seconds delta is a fact to note, not a gate failure |
@@ -161,34 +187,50 @@ device (the device logs from step 6 are the evidence).
 
 ## Step 6 — the lockout drill (deliberate, throwaway, ONE failure)
 
-This step exists to prove vigil spends exactly one failed login. It will make
-the device record **exactly one** failed authentication. Do it against a
-throwaway entry, never your working device ids, and never repeat a wrong
-password outside this sequence.
+This step exists to prove vigil spends exactly one failed login. It will
+make the device record **exactly one** failed authentication — that
+attempt is spent from the real device's actual failed-login budget for that
+user and is **not recoverable** by anything vigil does; only the device's
+own reset policy returns it. Do it against a throwaway id under a unique
+prefix (`accept-<date>-drill`), never a configured id, and never repeat a
+wrong password outside this sequence.
 
-    printf '%s\n' 'deliberately-wrong-password' | \
-      .build/release/vigil device add lockout-drill --vendor hikvision \
-        --host <lab-camera-address> --http-port <api-port> --user <user> --password-stdin
-    .build/release/vigil device probe lockout-drill    # expect: exit 4, one auth attempt
-    .build/release/vigil device probe lockout-drill    # expect: exit 4 AGAIN, with ZERO network traffic
+1. Confirm the id is new to BOTH namespaces (rule 3's reason):
+
+       .build/release/vigil device ls                       # no match
+       security find-generic-password -a "accept-<date>-drill" \
+         -s io.github.pom11.vigil >/dev/null 2>&1 && echo EXISTS || echo new
+
+   Proceed only on `new`.
+2. Add it typed at the prompt (no `--password-stdin`, no password in
+   history), entering a **deliberately wrong** value when prompted:
+
+       .build/release/vigil device add accept-<date>-drill --vendor <vendor> \
+         --host <lab-camera-address> --http-port <api-port> --user <user>
+
+3. The drill itself:
+
+       .build/release/vigil device probe accept-<date>-drill   # exit 4, one auth attempt
+       .build/release/vigil device probe accept-<date>-drill   # exit 4 AGAIN, ZERO network traffic
 
 Pass:
 
 - First probe: rc `4`, a message naming the refused credential and
-  `vigil device unlock lockout-drill`.
+  `vigil device unlock accept-<date>-drill`.
 - Second probe: rc `4` again, **immediately** (no timeout delay — the guard
   refuses without opening a socket).
-- **The device's own log is the verdict**: read it (device admin page, or
+- **The device's own log is the verdict**: read it (device management page, or
   your NVR's log view) and confirm exactly **one** failed login from this
   machine for this account across both probes. More than one is a gate
   failure — record it and stop the acceptance run.
 - Cleanup:
 
-      .build/release/vigil device unlock lockout-drill
-      .build/release/vigil device rm lockout-drill
+      .build/release/vigil device unlock accept-<date>-drill
+      .build/release/vigil device rm accept-<date>-drill
 
   (`rm` removes the config entry and its Keychain item; the unlock first
-  clears the local guard record — order is cosmetic, both must be gone.)
+  clears the local guard record — order is cosmetic, both must be gone.
+  Neither removes the one failure the device itself counted.)
 
 ## Step 7 — discover (LAN broadcast, no credentials)
 
@@ -208,6 +250,10 @@ Pass:
   characters, and each hint line is a copy-paste-safe
   `vigil device add …` — on the fixed build, hostile device strings arrive
   `<host>`-masked or single-quoted.
+- A hint line is a suggestion, not a runnable command: it carries
+  `--user '<user>'` as a deliberate placeholder, and you run it only for an
+  id that `device ls` proves is new (rule 3). For this acceptance run,
+  **run no hint at all** — just confirm the lines render safe.
 - **Nothing is added, written, or changed** — `device ls` output identical
   before and after is the evidence.
 
