@@ -1,0 +1,74 @@
+name: App build
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  app-build:
+    name: app-build
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      # Same pin as the build-test job (measured 2026-12-12: macos-15
+      # runners carry no Xcode 27; max 26.3). One pin per runner image,
+      # bump both together when the image gains 27.
+      XCODE_WANT: "26.3"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Select Xcode ${{ env.XCODE_WANT }}
+        run: |
+          set -u
+          pick=""
+          for app in "/Applications/Xcode_${XCODE_WANT}.app" /Applications/Xcode_${XCODE_WANT}*.app; do
+            if [ -d "$app" ]; then pick="$app"; break; fi
+          done
+          if [ -z "$pick" ]; then
+            echo "Xcode ${XCODE_WANT} is not installed on this runner. Installed Xcodes:" >&2
+            for app in /Applications/Xcode*.app; do
+              [ -d "$app" ] || continue
+              v=$(defaults read "${app}/Contents/Info" CFBundleShortVersionString 2>/dev/null || echo unknown)
+              echo "  $(basename "$app") -> $v" >&2
+            done
+            echo "Refusing to build on an unlisted toolchain — fail loudly, never silently skip." >&2
+            exit 1
+          fi
+          echo "Selecting ${pick}"
+          sudo xcode-select -s "${pick}/Contents/Developer"
+          got=$(xcodebuild -version | head -1 | awk '{print $2}')
+          echo "Selected: Xcode ${got}"
+          case "${got}" in
+            "${XCODE_WANT}"*) ;;
+            *) echo "Selected Xcode ${got} does not match wanted ${XCODE_WANT}" >&2; exit 1 ;;
+          esac
+          swift --version
+
+      - name: Install xcodegen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: |
+          set -u
+          xcodegen generate --spec apps/Vigil/project.yml
+          # Fail loudly if the spec did not produce what the build step
+          # names — a silent path drift here would build nothing.
+          test -d apps/Vigil/Vigil.xcodeproj
+
+      - name: Build VigilMac
+        run: |
+          # App-only build: no `swift build`, no tests, nothing installed,
+          # no signing identity — CODE_SIGNING_ALLOWED=NO means Xcode never
+          # looks for one. Package resolution pulls the same deps SPM uses,
+          # pinned by the root Package.resolved.
+          xcodebuild build \
+            -project apps/Vigil/Vigil.xcodeproj \
+            -scheme VigilMac \
+            -destination 'generic/platform=macOS' \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO

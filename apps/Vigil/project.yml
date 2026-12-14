@@ -1,0 +1,50 @@
+# vigil 2.0 — xcodegen spec for the macOS app target.
+#
+# The app is NOT an SPM target: Package.swift stays the source of truth for
+# CLI + libraries and is untouched by this file. The app links VigilCore as a
+# local package reference, so there is exactly one definition of VigilCore.
+#
+# Generate with:  xcodegen generate --spec apps/Vigil/project.yml
+# (Vigil.xcodeproj is generated output — gitignored, never committed.)
+#
+# No signing identity is configured anywhere: CI builds with
+# CODE_SIGNING_ALLOWED=NO on the xcodebuild command line.
+
+name: Vigil
+
+options:
+  bundleIdPrefix: io.github.pom11
+  deploymentTarget:
+    # Matches Package.swift (.macOS(.v14)); a lower app target would make
+    # Xcode refuse to link the package.
+    macOS: "14.0"
+  createIntermediateGroups: true
+
+packages:
+  vigil:
+    path: ../..
+
+targets:
+  VigilMac:
+    type: application
+    platform: macOS
+    sources:
+      - Sources/VigilMac
+    dependencies:
+      - package: vigil
+        product: VigilCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.pom11.vigil.mac
+        # Xcode synthesizes the Info.plist from build settings; the scaffold
+        # has no plist-specific keys yet, so nothing to hand-maintain.
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_VERSION: "6.0"
+
+schemes:
+  # Explicit shared scheme so `xcodebuild -scheme VigilMac` in CI is
+  # deterministic and never depends on auto-scheme naming.
+  VigilMac:
+    build:
+      targets:
+        VigilMac: all
