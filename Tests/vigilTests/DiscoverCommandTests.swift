@@ -94,16 +94,18 @@ final class DiscoverCommandTests: XCTestCase {
         // Two rows, two hints — each naming its own host and vendor.
         let hints = out.split(separator: "\n").filter { $0.contains("add with: vigil device add ") }
         XCTAssertEqual(hints.count, 2, out)
-        XCTAssertTrue(hints[0].contains("--vendor hikvision --host 198.51.100.7"), hints[0].description)
-        XCTAssertTrue(hints[1].contains("--vendor axis --host 198.51.100.21"), hints[1].description)
+        // Single-quoted after the #29 security review: every argument the
+        // hint emits is a POSIX single-quoted token, device data included.
+        XCTAssertTrue(hints[0].contains("--vendor 'hikvision' --host '198.51.100.7'"), hints[0].description)
+        XCTAssertTrue(hints[1].contains("--vendor 'axis' --host '198.51.100.21'"), hints[1].description)
     }
 
     func testUnknownVendorRowKeepsPlaceholders() async {
         let r = await runScan([unknownRow])
         XCTAssertTrue(r.out.contains("—"), "nil model/serial render as em-dash, not blank: \(r.out)")
-        XCTAssertTrue(r.out.contains("--vendor <hikvision|axis>"), r.out)
+        XCTAssertTrue(r.out.contains("--vendor '<hikvision|axis>'"), r.out)
         // No serial: the suggested id comes from the host, dots folded to dashes.
-        XCTAssertTrue(r.out.contains("vigil device add synth-box-local "), r.out)
+        XCTAssertTrue(r.out.contains("vigil device add 'synth-box-local' "), r.out)
     }
 
     func testHintNeverCarriesCredentialOrConfigValues() async {
@@ -112,16 +114,16 @@ final class DiscoverCommandTests: XCTestCase {
         // credential (or a guessed user) smuggled into a hint gets typed
         // into a shell without being read.
         let hint = DiscoverHint.addCommand(for: sadpRow)
-        let tail = "--user <user> --password-stdin"
+        let tail = "--user '<user>' --password-stdin"
         XCTAssertTrue(hint.hasSuffix(tail), hint)
         let flags = hint.split(separator: " ").filter { $0.hasPrefix("--") }.map(String.init)
         XCTAssertEqual(flags, ["--vendor", "--host", "--user", "--password-stdin"], hint)
-        XCTAssertTrue(hint.contains("--vendor hikvision"), hint)
-        // The only token after "--user" may be the literal placeholder; the
-        // password flag is stdin-fed and therefore takes NO value at all.
+        XCTAssertTrue(hint.contains("--vendor 'hikvision'"), hint)
+        // The only token after "--user" may be the quoted literal placeholder;
+        // the password flag is stdin-fed and therefore takes NO value at all.
         let parts = hint.split(separator: " ").map(String.init)
         guard let userIdx = parts.firstIndex(of: "--user") else { return XCTFail(hint) }
-        XCTAssertEqual(parts[userIdx + 1], "<user>", parts.description)
+        XCTAssertEqual(parts[userIdx + 1], "'<user>'", parts.description)
     }
 
     // MARK: - Suggested ids
@@ -161,7 +163,7 @@ final class DiscoverCommandTests: XCTestCase {
         XCTAssertEqual(devices[0]["vendor"] as? String, "hikvision")
         XCTAssertTrue(devices[1]["serial"] is NSNull, "ws row has no serial — explicit null, not omission")
         XCTAssertTrue(devices[2]["vendor"] is NSNull)
-        XCTAssertTrue((devices[2]["add_command"] as! String).contains("--vendor <hikvision|axis>"))
+        XCTAssertTrue((devices[2]["add_command"] as! String).contains("--vendor '<hikvision|axis>'"))
     }
 
     // MARK: - Dedup survives the command layer
@@ -179,6 +181,146 @@ final class DiscoverCommandTests: XCTestCase {
         XCTAssertEqual(hints.count, 1, r.out)
         XCTAssertTrue(r.out.contains("hikvision"), r.out)
         XCTAssertFalse(r.out.contains("onvif-thing"), "no field merge across probes: \(r.out)")
+    }
+
+    // MARK: - Hostile host strings (the #29 security review)
+    //
+    // The threat model here is the operator's own shell: discover prints a
+    // line that INVITES a paste, and a pasted line runs. A device-claimed
+    // host is unauthenticated wire data — it may advertise anything. So the
+    // gate is exact: for a host that cannot be an address, the hint emits
+    // the literal placeholder and NOTHING of the wire value. Equality on
+    // the full hint is the strongest form of that claim — a `contains`
+    // check can pass while a fragment of the payload rides along.
+    //
+    // Every value below is synthetic and invented, per the plan's law.
+
+    /// The hint for a host carrying `host`, with a fixed serial so the id
+    /// slot is constant and the ONLY variable under test is the host.
+    private func hintWithHost(_ host: String) -> String {
+        DiscoverHint.addCommand(for: DiscoveredDevice(
+            vendor: .axis, host: host, model: nil,
+            serial: "SYNTHGATE0000001", source: .wsDiscovery))
+    }
+
+    /// The one legal rendering for a gated host.
+    private let gatedHint = "vigil device add 'synthgate0000001' --vendor 'axis' "
+        + "--host '<host>' --user '<user>' --password-stdin"
+
+    private func assertHostGated(_ host: String, file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertEqual(hintWithHost(host), gatedHint,
+                       "host \(String(reflecting: host)) must never reach the shell raw",
+                       file: file, line: line)
+    }
+
+    func testCommandSubstitutionHostIsGated() {
+        assertHostGated("$(touch /tmp/x)")
+    }
+
+    func testBacktickHostIsGated() {
+        assertHostGated("synth-`touch x`.local")
+    }
+
+    func testSemicolonHostIsGated() {
+        assertHostGated(";rm")
+    }
+
+    func testNewlineHostIsGated() {
+        assertHostGated("synth.local\nrm -rf /tmp/synthetic")
+    }
+
+    func testScreenClearHostIsGated() {
+        assertHostGated("\u{1b}[2Jsynth.local")
+    }
+
+    func testThreeHundredCharLabelIsGated() {
+        // The hostname bound is 253 chars; a 300-char label must not appear
+        // raw, whatever else about it looks host-shaped.
+        assertHostGated(String(repeating: "a", count: 300))
+    }
+
+    func testRealAddressesStayRealAndSingleQuoted() {
+        // The gate must not eat honest data: an IPv4, an IPv6, and a strict
+        // hostname all survive VERBATIM, inside single quotes.
+        for host in ["198.51.100.7", "2001:db8::7", "synth-box.local"] {
+            XCTAssertEqual(hintWithHost(host),
+                           "vigil device add 'synthgate0000001' --vendor 'axis' "
+                           + "--host '\(host)' --user '<user>' --password-stdin",
+                           "a real address must pass the gate verbatim: \(host)")
+        }
+    }
+
+    func testPosixQuotingEscapesEmbeddedQuote() {
+        // Single-quoting needs exactly one escape: close, an escaped quote,
+        // reopen — `'\''`. Pinned on the emitter itself, since after the
+        // host gate no legal host token can contain a quote at all.
+        XCTAssertEqual(DiscoverHint.posixSingleQuoted("a'b"), "'a'\\''b'")
+        XCTAssertEqual(DiscoverHint.posixSingleQuoted(""), "''")
+        XCTAssertEqual(DiscoverHint.posixSingleQuoted("$(rm -rf /)"), "'$(rm -rf /)'")
+    }
+
+    // MARK: - Control characters never reach the terminal (the #29 review)
+    //
+    // A terminal is not a data sink: ESC clears screens, sets titles, moves
+    // the cursor. Device-claimed text is unauthenticated advertisement, so
+    // no C0/C1 codepoint gets out of the text renderer. The `--json` path
+    // is NOT sanitized — JSON encoding already makes control text safe —
+    // which is why the two renderings are asserted apart.
+
+    func testTableEmitsNoESCFromHostModelSerialOrSource() async {
+        // One row per printed field, each carrying an ESC `[2J` (screen
+        // clear) in exactly ONE of host / model / serial, plus a bonjour
+        // source whose wire-supplied service type carries one — the
+        // SOURCE column is device data too, via `bonjour(<serviceType>)`.
+        let esc = "\u{1b}[2J"
+        let rows = [
+            DiscoveredDevice(vendor: .hikvision, host: "198.51.100.31\(esc)",
+                             model: nil, serial: nil, source: .sadp),
+            DiscoveredDevice(vendor: .axis, host: "198.51.100.32",
+                             model: "AXIS-SYNTH\(esc)", serial: nil, source: .wsDiscovery),
+            DiscoveredDevice(vendor: .axis, host: "198.51.100.33",
+                             model: nil, serial: "SYNTH\(esc)000001", source: .wsDiscovery),
+            DiscoveredDevice(vendor: nil, host: "198.51.100.34",
+                             model: nil, serial: nil, source: .bonjour("_synth\u{1b}_http._tcp")),
+        ]
+        let r = await runScan(rows)
+        XCTAssertFalse(r.out.unicodeScalars.contains { $0 == "\u{1b}" },
+                       "ESC bytes reached the operator's terminal output")
+    }
+
+    func testTableEmitsNoControlCharsBeyondESC() async {
+        // The rule is all C0/C1, not just ESC: NUL, BEL, CR, DEL and the
+        // C1 CSI (U+009B) are each a codepoint a terminal acts on. LF is
+        // EXCEPTED — it is the renderer's own line structure, visible as
+        // the table's rows — and that exception makes the CR check mean
+        // what it should: a device does not get to author line breaks in
+        // the operator's terminal. Ranges asserted independently of the
+        // renderer's own predicate, so a mutated renderer cannot agree
+        // with the test.
+        let hostile = "S\u{00}\u{07}\rS\u{7f}DEL\u{9b}END"
+        let r = await runScan([DiscoveredDevice(
+            vendor: .hikvision, host: "198.51.100.35\u{07}",
+            model: nil, serial: hostile, source: .sadp)])
+        let offenders = r.out.unicodeScalars.filter {
+            $0 != "\n" && ($0.value < 0x20 || (0x7F...0x9F).contains($0.value))
+        }
+        XCTAssertEqual(offenders.map { String(format: "U+%04X", $0.value) }, [],
+                       "a control scalar survived the table renderer")
+    }
+
+    func testJSONPathKeepsDeviceFactsUnchanged() async throws {
+        // The other half of the rule: the sanitizer is a TEXT-mode rule,
+        // not a data rule. The JSON payload still carries the exact
+        // advertised string — JSON escaping, not stripping, is what makes
+        // that surface safe, and a downstream parser owns the value.
+        let esc = "S\u{1b}[2J0000001"
+        let r = await runScan([DiscoveredDevice(vendor: .hikvision, host: "198.51.100.36",
+                                                model: nil, serial: esc, source: .sadp)],
+                              json: true)
+        let doc = try JSONSerialization.jsonObject(with: Data(r.out.utf8)) as! [String: Any]
+        let devices = doc["devices"] as! [[String: Any]]
+        XCTAssertEqual(devices[0]["serial"] as? String, esc,
+                       "JSON stays JSON-encoded — no change to the payload path")
     }
 
     // MARK: - The usage guard (2), pinned offline

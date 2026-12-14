@@ -72,11 +72,22 @@ struct DiscoveryRunner: Sendable {
 /// placeholders: this run has no user and must not want a password.
 enum DiscoverHint {
     /// The full suggested command line for one row.
+    ///
+    /// SECURITY (the #29 review): this string exists to be PASTED, and a
+    /// pasted line runs. Every value in it below the command name is
+    /// device-influenced — an id drawn from the advertised serial, a host
+    /// from the wire — so nothing is emitted raw. Each argument passes
+    /// through `posixSingleQuoted`, and the host additionally through
+    /// `hostToken`'s address-or-placeholder gate. Inside single quotes no
+    /// escape character exists and no substitution happens: `$(...)`,
+    /// backticks, `;`, `|`, newlines — all of it is data to the shell,
+    /// which is exactly the property a copy-me line needs.
     static func addCommand(for device: DiscoveredDevice) -> String {
-        let host = hostToken(device.host)
-        let vendor = device.vendor.map(\.rawValue) ?? "<hikvision|axis>"
-        return "vigil device add \(suggestedID(for: device)) --vendor \(vendor) "
-            + "--host \(host) --user <user> --password-stdin"
+        let id = posixSingleQuoted(suggestedID(for: device))
+        let vendor = posixSingleQuoted(device.vendor.map(\.rawValue) ?? "<hikvision|axis>")
+        let host = posixSingleQuoted(hostToken(device.host))
+        return "vigil device add \(id) --vendor \(vendor) --host \(host) "
+            + "--user \(posixSingleQuoted("<user>")) --password-stdin"
     }
 
     /// A device id drawn from the serial (or the host, for a device that
@@ -97,11 +108,61 @@ enum DiscoverHint {
         return out.isEmpty ? "<id>" : out
     }
 
-    /// The host as a shell token. Wire addresses never contain spaces, but an
-    /// mDNS instance name can, and a hint that breaks quoting is a hint that
-    /// mis-adds a device.
+    /// The host as a shell token — a GATE, not a quoter.
+    ///
+    /// The real host is emitted ONLY when it can be nothing but an
+    /// address: an IPv4/IPv6 literal (`isAddressLiteral`) or a strict
+    /// hostname (`isStrictHostname`). Everything else — command
+    /// substitutions, pipes, `;`, newlines, ESC sequences, over-long
+    /// labels — collapses to the literal placeholder `<host>`: inert in a
+    /// shell, and honest about a wire that spelled its address as code.
+    /// Ports are never part of this token; nothing here puts one in.
+    ///
+    /// The surviving token is still single-quoted by the caller — belt and
+    /// braces: the gate decides WHAT may be named, the quoting decides how.
     static func hostToken(_ host: String) -> String {
-        host.contains(" ") || host.contains("'") ? "\"\(host)\"" : host
+        (isAddressLiteral(host) || isStrictHostname(host)) ? host : "<host>"
+    }
+
+    /// True only for a bare IPv4 or IPv6 literal. `inet_pton` is strict by
+    /// design: it rejects spaces, `;`, brackets, `%zone` suffixes — every
+    /// character a presentation address cannot contain.
+    static func isAddressLiteral(_ host: String) -> Bool {
+        // A NUL scalar would trap the String→C-string bridge before
+        // inet_pton could reject it. No address has one; refuse first.
+        guard host.utf8.firstIndex(of: 0) == nil else { return false }
+        var v4 = in_addr()
+        if inet_pton(AF_INET, host, &v4) == 1 { return true }
+        var v6 = in6_addr()
+        return inet_pton(AF_INET6, host, &v6) == 1
+    }
+
+    /// `^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$` checked by hand
+    /// over UTF-8 bytes rather than by regex, deliberately: this gate is
+    /// the exact line between a safe hint and a shell command, and a regex
+    /// engine's `$` has line-terminator subtleties no paste-able line
+    /// should ever lean on. Byte-wise the rule is identical — every byte
+    /// ASCII alnum, `.` or `-`, first and last byte alnum, at most 253
+    /// bytes. Any non-ASCII byte fails outright.
+    static func isStrictHostname(_ host: String) -> Bool {
+        func alnum(_ b: UInt8) -> Bool {
+            (0x30...0x39).contains(b) || (0x41...0x5A).contains(b) || (0x61...0x7A).contains(b)
+        }
+        guard let first = host.utf8.first, let last = host.utf8.last,
+              host.utf8.count <= 253, alnum(first), alnum(last) else { return false }
+        return host.utf8.allSatisfy { alnum($0) || $0 == 0x2E || $0 == 0x2D }
+    }
+
+    /// POSIX single-quoting — the only shell quoting that is inert by
+    /// construction. Inside `'...'` there is no escape character and no
+    /// substitution, so the single operation needed is: close, emit an
+    /// escaped quote, reopen — an embedded `'` becomes 'backslash-quote'
+    /// spliced between two quote pairs (see the pinned test for the exact
+    /// byte pattern). Double-quoting is never used here, and never should
+    /// be: `$`, backticks and backslash are all LIVE inside double quotes,
+    /// which is precisely how PR #29's hint could become a command.
+    static func posixSingleQuoted(_ s: String) -> String {
+        "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 }
 
@@ -110,6 +171,29 @@ enum DiscoverHint {
 /// The human rendering: five columns, one indented `add with:` line per row,
 /// one footer. Same facts as the payload, shaped twice (1.9's rule).
 enum DiscoverTable {
+    /// Device-advertised text is not allowed to move the operator's cursor.
+    ///
+    /// C0 (U+0000…U+001F), DEL (U+007F) and C1 (U+0080…U+009F) — the
+    /// Unicode `Cc` category spelled as the scalar-value ranges it
+    /// literally is, no Unicode-property table between the rule and the
+    /// check — are what a terminal ACTS on (clear screen, set title, move
+    /// cursor), not what it prints, and every field below is
+    /// unauthenticated advertisement text, the `bonjour(<serviceType>)`
+    /// source key included. They are stripped, not escaped-visible: a
+    /// stripped field looks odd, which is honest, and the `add with:` line
+    /// under the row names the host through its own gate regardless.
+    ///
+    /// The `--json` path is deliberately NOT sanitized — JSON encoding
+    /// already makes control text inert there, and a downstream parser
+    /// owns the value. Kept in this file per the review card: hoisting a
+    /// shared helper into Output.swift is a separate call for the first
+    /// other command that needs one.
+    static func printable(_ s: String) -> String {
+        String(String.UnicodeScalarView(s.unicodeScalars.filter { scalar in
+            !(scalar.value < 0x20 || (0x7F...0x9F).contains(scalar.value))
+        }))
+    }
+
     static func text(_ devices: [DiscoveredDevice], secondsLabel: String) -> String {
         if devices.isEmpty {
             return "no device answered within \(secondsLabel) s — a normal outcome on a quiet network. "
@@ -117,7 +201,9 @@ enum DiscoverTable {
         }
         let header = ["HOST", "VENDOR", "MODEL", "SERIAL", "SOURCE"]
         let rows: [[String]] = devices.map {
-            [$0.host, $0.vendor?.rawValue ?? "—", $0.model ?? "—", $0.serial ?? "—", $0.source.key]
+            [printable($0.host), printable($0.vendor?.rawValue ?? "—"),
+             printable($0.model ?? "—"), printable($0.serial ?? "—"),
+             printable($0.source.key)]
         }
         var widths = header.map(\.count)
         for row in rows {
