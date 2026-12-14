@@ -58,8 +58,9 @@ public struct Sample: Sendable {
     /// Codec as the device spells it (`h264`, `h265`) — the `StreamProfile.codec`
     /// string, so a consumer can pick a decoder without a second lookup.
     public var codec: String
-    /// The access unit: NAL units concatenated in decode order, Annex-B
-    /// start codes included as the source emitted them.
+    /// The access unit: NAL units concatenated in decode order, raw — no
+    /// Annex-B start codes, no length prefixes (what IPCamKit emits is
+    /// what ships; a 2.2 decoder frames them as it needs).
     public var data: Data
     /// Source-defined timestamp, monotonic within one session.
     public var timestamp: Double
