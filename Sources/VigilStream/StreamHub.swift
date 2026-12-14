@@ -58,6 +58,8 @@ final class SessionState: @unchecked Sendable {
         set { lock.lock(); closeSource = newValue; lock.unlock() }
     }
 
+    /// Record one SUCCESSFUL connect. Failed dials never land here —
+    /// `connects` counts sessions that reached the device, not attempts.
     func recordConnect() {
         lock.lock(); connects += 1; state = .connected; lock.unlock()
     }
@@ -317,8 +319,17 @@ public actor StreamHub {
         firstSettler settled: FirstConnectBox
     ) async {
         guard let state = await hub.sessionState(for: key) else { return }
+        // 1-based count of DIALS made (failed dials count too, for the
+        // curve). Success/failure of the FIRST connect is not derivable
+        // from it — `connected` below is the authority on that.
         var attempt = 0
         var sawRefusal = false
+        // True once a connect has returned without throwing. This — not
+        // `attempt` — is the "has `start()` been answered yet?" predicate:
+        // a transient first-dial failure advances `attempt` while the
+        // first success is still owed, and an answered start is exactly
+        // one success (or one terminal fail) deep.
+        var connected = false
 
         while !Task.isCancelled {
             // ---- guard gate: the one place the hard rule is enforced ----
@@ -326,7 +337,10 @@ public actor StreamHub {
                 // Rejected earlier by THIS hub, a sibling session, the CLI,
                 // or a previous process's file. Either way the credential
                 // is barred from the wire and no connect happens.
-                if attempt == 0 {
+                // `!connected` — not `attempt == 0`: a transient first-dial
+                // failure has advanced `attempt` but has NOT answered
+                // `start()`, and only this branch may answer it now.
+                if !connected {
                     settled.fail(DeviceError.credentialRejected(deviceId: deviceID))
                 } else {
                     state.setState(.failed)
@@ -374,8 +388,26 @@ public actor StreamHub {
                 // (the RTSPProbe rule: our incapacity is never a device
                 // event). Backoff and retry, for as long as anyone is
                 // watching.
+                //
+                // And the attempt ENDS here: a connect that threw has not
+                // earned `recordConnect()` or an answer to `start()`. The
+                // old fall-through handed both to a session that never
+                // connected — a false success handle, a `connects` count
+                // inflated by failed dials, a `.connected` flash. Nothing
+                // below this catch runs for a failed dial.
                 state.noteError(String(describing: error))
+                await close()
+                state.sourceClosable = nil
+                state.recordBackoff()
+                // Increment BEFORE the sleep so a failed dial pays the same
+                // curve step a dead session pays at the tail below (first
+                // step 1 s; `seconds(attempt:)` with the pre-increment 0
+                // would return the 30 s cap as the very first wait).
+                attempt += 1
+                await sleep(StreamBackoff.seconds(attempt: attempt))
+                continue   // loop-top re-checks the guard: next dial is gated
             }
+            connected = true
             state.recordConnect()
             attempt += 1
             settled.succeedOnce()   // first successful connect answers start()
