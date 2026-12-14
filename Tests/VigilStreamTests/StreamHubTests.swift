@@ -136,6 +136,16 @@ final class StreamHubTests: XCTestCase {
         return (hub, guardFile)
     }
 
+    /// Poll to "no record for this key" — the table entry is removed on
+    /// the loop's exit path, so a stop's completion is observed, not assumed.
+    private func waitUntilStatsGone(_ hub: StreamHub, _ key: StreamKey) async -> Bool {
+        for _ in 0..<100 {
+            if await hub.stats(for: key) == nil { return true }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        return false
+    }
+
     /// Poll the supervisor's own record until a condition holds (bounded),
     /// then hand back the last read — so every assertion is made on one
     /// coherent snapshot, never three reads of a moving session.
@@ -237,12 +247,7 @@ final class StreamHubTests: XCTestCase {
             try await Task.sleep(nanoseconds: 20_000_000)
         }
         XCTAssertTrue(closed, "stop-all: the socket is let go")
-        // The table entry goes on the loop's exit too — poll to nil.
-        var gone = false
-        for _ in 0..<50 {
-            if await hub.stats(for: key) == nil { gone = true; break }
-            try await Task.sleep(nanoseconds: 20_000_000)
-        }
+        let gone = await waitUntilStatsGone(hub, key)
         XCTAssertTrue(gone, "and the session is gone from the table")
 
         let c = try await hub.start(device: device, profile: profile)
