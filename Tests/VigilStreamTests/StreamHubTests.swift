@@ -16,7 +16,15 @@ final class FakeRTSP: StreamSource, @unchecked Sendable {
     enum FakeEvent: Sendable {
         case sample(Int)
         case drop        // transient transport death — explicitly NOT a refusal
+        case connectFail // transient connect failure (refused route, reset) — NOT a refusal
         case hold        // stays "open" until the session task is cancelled
+    }
+
+    /// What this attempt's connect does, read off the script run for it.
+    enum ConnectVerdict: Sendable {
+        case ok
+        case refuse      // credential refused: the authRejected path
+        case transient   // FakeConnectFail: the backoff-and-retry path
     }
 
     /// One connect reached the transport, counted per attempt. With a
@@ -43,13 +51,17 @@ final class FakeRTSP: StreamSource, @unchecked Sendable {
 
     func connect(base _: String, streamId _: String, username _: String,
                  password _: String) async throws {
-        let refuseNow = arrive()   // sync: NSLock never held across an await
-        if refuseNow { throw StreamError.authRejected(deviceId: "nvr-fake") }
+        let verdict = arrive()   // sync: NSLock never held across an await
+        switch verdict {
+        case .ok: break
+        case .refuse: throw StreamError.authRejected(deviceId: "nvr-fake")
+        case .transient: throw FakeConnectFail()
+        }
     }
 
     /// One connect arrived: count it (and the credential it carries),
-    /// report whether this attempt is scripted to refuse.
-    private func arrive() -> Bool {
+    /// report this attempt's scripted verdict.
+    private func arrive() -> ConnectVerdict {
         lock.lock()
         defer { lock.unlock() }
         attempt += 1
@@ -57,7 +69,12 @@ final class FakeRTSP: StreamSource, @unchecked Sendable {
         // the counter "never re-send" is measured against.
         _counts.opens += 1
         _counts.credentialSends += 1
-        return refuse
+        if refuse { return .refuse }
+        let run = attemptScript(attempt: attempt)
+        if run.contains(where: { if case .connectFail = $0 { return true }; return false }) {
+            return .transient
+        }
+        return .ok
     }
 
     func samples() -> ErasedSampleIterator {
@@ -67,19 +84,23 @@ final class FakeRTSP: StreamSource, @unchecked Sendable {
         return eraseSamples(Scripted(events: attemptScript(attempt: n)))
     }
 
-    /// The flat script split on `.drop`: attempt k serves run k, and the
-    /// drop itself is the last event of its own run (it kills that run).
+    /// The flat script split into per-attempt runs: `.drop` and
+    /// `.connectFail` each END the run they appear in (both kill their
+    /// attempt — the drop in the feed phase, the connectFail at connect).
+    /// Once the script is spent the LAST run repeats, so "fails forever"
+    /// needs one event, not a thousand.
     private func attemptScript(attempt: Int) -> [FakeEvent] {
         var runs: [[FakeEvent]] = [[]]
         for event in script {
-            if case .drop = event {
-                runs[runs.count - 1].append(event)
-                runs.append([])
-            } else {
-                runs[runs.count - 1].append(event)
-            }
+            runs[runs.count - 1].append(event)
+            if case .drop = event { runs.append([]) }
+            if case .connectFail = event { runs.append([]) }
         }
-        return attempt <= runs.count ? runs[attempt - 1] : []
+        // The final split event opens a run the script never fills: drop
+        // that empty tail, or "repeat the last run" would repeat NOTHING
+        // — a silent connect-ok/empty-feed loop, not the scripted fate.
+        if let last = runs.last, last.isEmpty, runs.count > 1 { runs.removeLast() }
+        return runs[min(attempt, runs.count) - 1]
     }
 
     struct Scripted: AsyncIteratorProtocol {
@@ -92,6 +113,9 @@ final class FakeRTSP: StreamSource, @unchecked Sendable {
                               timestamp: Double(n), isKeyframe: n == 1)
             case .drop:
                 throw FakeDrop()
+            case .connectFail:
+                // Defensive: a fixed hub never iterates a failed attempt.
+                throw FakeConnectFail()
             case .hold:
                 // "open forever", cancellation-aware: the session task's
                 // cancel is the only thing that ends this attempt.
@@ -102,6 +126,10 @@ final class FakeRTSP: StreamSource, @unchecked Sendable {
     }
 
     struct FakeDrop: Error {}
+
+    /// A plain, non-refusal connect error: the class of failure the hub
+    /// must back off on and NEVER answer `start()` with.
+    struct FakeConnectFail: Error {}
 
     func close() async {
         bumpClose()
@@ -144,6 +172,21 @@ final class StreamHubTests: XCTestCase {
             try? await Task.sleep(nanoseconds: 10_000_000)
         }
         return false
+    }
+
+    /// Poll to "a retrying, never-connected session is on the table".
+    /// Unlike `waitStats` this TOLERATES a missing record: a session
+    /// launched from a still-scheduled task has not arrived yet, and
+    /// "not there this instant" is not the failure this poll means.
+    private func waitRetrying(_ hub: StreamHub, _ key: StreamKey) async -> StreamStats? {
+        for _ in 0..<200 {
+            if let s = await hub.stats(for: key),
+               s.reconnects >= 1, s.state == .backingOff, s.connects == 0 {
+                return s
+            }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        return nil
     }
 
     /// Poll the supervisor's own record until a condition holds (bounded),
@@ -333,6 +376,156 @@ final class StreamHubTests: XCTestCase {
         }
         XCTAssertEqual(fake.counts.opens, 0)
     }
+
+    /// The fall-through defect, pinned: a transient, non-refusal first
+    /// connect failure (refused route, reset) must NOT answer `start()`.
+    /// The old generic connect-catch recorded the error and fell through
+    /// to `recordConnect()` + `settled.succeedOnce()`, handing out a
+    /// success handle, a counted connect, and a `.connected` flash for a
+    /// session that never connected.
+    func testTransientFirstConnectNeverAnswersStart() async throws {
+        // One `.connectFail` and the last run repeats: every dial fails,
+        // all of it at zero slept time (the injected scheduler records).
+        let fake = FakeRTSP(script: [.connectFail])
+        let recorder = RecordingSleep()
+        let (hub, guardFile) = makeHub(fake, sleep: recorder)
+
+        // start() must stay PENDING: not a success (never connected), not
+        // a throw (nothing terminal has happened — the hub is still dialing).
+        let dev = device, prof = profile
+        let answered = AnswerFlag()
+        let started = Task {
+            defer { answered.up() }
+            _ = try? await hub.start(device: dev, profile: prof)
+        }
+
+        // The supervisor must be visibly retrying, and its counters must
+        // tell the truth while it is.
+        guard let stats = await waitRetrying(hub, key) else {
+            started.cancel(); await hub.stopAll()
+            return XCTFail("no retrying, never-connected session ever appeared on the table")
+        }
+        XCTAssertEqual(stats.connects, 0, "failed dials are not connects")
+
+        // Margin for a fall-through bug: a false answer would have landed
+        // on the very first retry — microseconds after the first recorded
+        // backoff, long before this poll.
+        try await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertFalse(answered.value, "a never-connected session must not answer start()")
+
+        let rejected = await guardFile.isRejected("nvr-fake")
+        XCTAssertFalse(rejected, "a refused route is our incapacity, never a credential event")
+        let delays = recorder.delays
+        XCTAssertFalse(delays.isEmpty)
+        XCTAssertTrue(delays.allSatisfy { $0 > 0 }, "backoff is never zero: \(delays)")
+        XCTAssertEqual(delays.first ?? -1, StreamBackoff.seconds(attempt: 1),
+                       "the FIRST wait a failed dial asks for is the curve's first step")
+
+        started.cancel()
+        await hub.stopAll()
+        // The started task parks on FirstConnectBox.wait by contract (only
+        // a first success or a terminal failure resumes it); cancelling the
+        // caller cannot answer it, so it is intentionally left suspended.
+    }
+
+    /// The fixed loop's other half: transient dial 1, success on dial 2 —
+    /// and `start()`, still pending through the retry, is answered by the
+    /// success ALONE. `connects` stays 1 (the one connect that reached the
+    /// device), the failed dial shows as a reconnect, and its source was
+    /// let go before the re-dial.
+    func testSecondDialSuccessAnswersStillPendingStart() async throws {
+        let fake = FakeRTSP(script: [.connectFail, .sample(5), .hold])
+        let recorder = RecordingSleep()
+        let (hub, _) = makeHub(fake, sleep: recorder)
+
+        // Returning AT ALL is the assertion: it could only come from the
+        // SECOND connect, the first having failed transiently.
+        let sub = try await hub.start(device: device, profile: profile)
+
+        // Everything below is deterministic at this point: the loop is
+        // parked in `.hold`, so no counter can move under the assertions.
+        XCTAssertEqual(recorder.delays, [StreamBackoff.seconds(attempt: 1)],
+                       "exactly one backoff — the first-dial retry — and start() "
+                       + "only returned after the second connect succeeded")
+        XCTAssertEqual(fake.counts.closes, 1,
+                       "the failed dial's source was closed before the re-dial")
+
+        let stats = await waitStats(hub, key) { $0.samples >= 1 }
+        guard let stats else { return XCTFail("session missing from the table") }
+        XCTAssertEqual(stats.connects, 1, "connects counts the one connect that SUCCEEDED")
+        XCTAssertEqual(stats.reconnects, 1, "the failed dial is a reconnect, not a connect")
+        XCTAssertEqual(stats.samples, 1)
+        XCTAssertEqual(stats.state, .connected)
+        XCTAssertEqual(fake.counts.opens, 2, "two dials reached the transport")
+        await sub.finish()
+    }
+
+    /// Lockout-parity through the fix: if the guard gains a rejection
+    /// while `start()` is still pending behind transient failures, the
+    /// guard gate answers it — the CLI's own error, not a success, not a
+    /// hang. (The predicate here is `!connected`, not `attempt == 0`:
+    /// failed dials advance `attempt`.)
+    func testGuardRejectionWhileStartPendingAnswersIt() async throws {
+        let fake = FakeRTSP(script: [.connectFail])
+        let (hub, guardFile) = makeHub(fake, sleep: RecordingSleep())
+
+        let dev = device, prof = profile
+        let answered = AnswerFlag()
+        let started = Task { () -> StartOutcome in
+            defer { answered.up() }
+            do {
+                _ = try await hub.start(device: dev, profile: prof)
+                return .connected
+            } catch let error as DeviceError {
+                return .refused(error)
+            } catch {
+                return .other(String(describing: error))
+            }
+        }
+
+        guard await waitRetrying(hub, key) != nil else {
+            started.cancel(); await hub.stopAll()
+            return XCTFail("expected a retrying, never-connected session")
+        }
+        // A sibling actor (the CLI, another session) marks the device
+        // rejected. The next guard pass must end this session with the
+        // CLI's error on the still-pending start().
+        try await guardFile.markRejected("nvr-fake")
+
+        var answeredIt = false
+        for _ in 0..<100 {
+            if answered.value { answeredIt = true; break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        guard answeredIt else {
+            started.cancel(); await hub.stopAll()
+            return XCTFail("the guard gate must answer a pending start()")
+        }
+        let outcome = await started.value   // completed: value returns at once
+        guard case .refused(let deviceError) = outcome else {
+            return XCTFail("expected DeviceError.credentialRejected, got \(String(describing: outcome))")
+        }
+        XCTAssertEqual(deviceError, .credentialRejected(deviceId: "nvr-fake"),
+                       "the CLI's own error, from the same guard")
+        await hub.stopAll()
+    }
+}
+
+/// Did a launched `start()` task answer? Set by the task body itself —
+/// `Task` has no `isCompleted` readable on this SDK, and a task parked on
+/// a never-resumed continuation never "completes" on its own.
+final class AnswerFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _set = false
+    var value: Bool { lock.lock(); defer { lock.unlock() }; return _set }
+    func up() { lock.lock(); _set = true; lock.unlock() }
+}
+
+/// Outcome of one `hub.start(...)` attempt, Sendable for the task that runs it.
+enum StartOutcome: Sendable {
+    case connected
+    case refused(DeviceError)
+    case other(String)
 }
 
 /// The injected scheduler: records every requested delay instead of
