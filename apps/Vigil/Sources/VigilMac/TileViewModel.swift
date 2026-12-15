@@ -349,19 +349,74 @@ final class TileViewModel {
     /// Drain one session. Returns when the feed ends, the watchdog trips,
     /// or the generation retires. Never issues a connect itself.
     ///
-    /// Isolation story: this method (and `runLoop`) run ON the main actor;
-    /// the two group tasks below are its only nonisolated bodies, and each
-    /// reaches back through `MainActor.run` for the fields it may publish.
-    /// They share exactly one value, `LastSampleAt`, which is lock-guarded
-    /// and never held across an await.
+    /// Isolation story (measured, t_f7079f0a): a `withTaskGroup` child
+    /// INHERITS the isolation of the function that adds it — a group
+    /// spawned here, a main-actor method, would run the whole sample pump
+    /// ON the main actor, and an XCTest main-actor queue stalls that pump
+    /// for seconds (the t_d409725f diagnosis). So the pump lives in
+    /// `Self.pump`, a NONISOLATED function: its children really are
+    /// nonisolated, and only the two publish closures below — short
+    /// `MainActor.run` bodies — touch view-model state. They share exactly
+    /// one value with the pump, `LastSampleAt`, which is lock-guarded and
+    /// never held across an await.
     private func runFeed(_ feed: any TileFeed, generation gen: Int) async {
         let key = TileStreamKey(deviceId: device.id, streamId: profile.id)
+        let outcome = await Self.pump(
+            feed: feed,
+            key: key,
+            makeConsumer: makeConsumer,
+            monotonic: monotonic,
+            wait: wait,
+            streaming: streaming,
+            publishDecoded: { [weak self] in
+                await MainActor.run {
+                    guard let self else { return }
+                    self.decodedCount += 1
+                    // Same main-actor block as the counter: an observer
+                    // that sees the count sees the chip.
+                    if self.chip != .live { self.setChip(.live) }
+                }
+            },
+            publishBlocked: { [weak self] sentence in
+                await MainActor.run {
+                    self?.setChip(.blocked(sentence))
+                }
+            }
+        )
+        switch outcome {
+        case .ended:
+            break
+        case .stale:
+            // A blocked consumer's terminal sentence outranks stale:
+            // it already ended the feed, this one must not overwrite it.
+            if !isBlockedChip {
+                setChip(.stale)
+            }
+        case .blocked:
+            break   // publishBlocked made the sentence visible, already
+        }
+    }
+
+    /// The session pump, OFF the main actor (see `runFeed`'s header). It
+    /// publishes through the two closures and never touches a
+    /// main-actor-isolated value directly; everything it captures is
+    /// Sendable by declaration.
+    nonisolated private static func pump(
+        feed: any TileFeed,
+        key: TileStreamKey,
+        makeConsumer: @escaping @Sendable () -> any FrameConsumer,
+        monotonic: @escaping @Sendable () -> TimeInterval,
+        wait: @escaping @Sendable (TimeInterval) async -> Void,
+        streaming: any TileStreaming,
+        publishDecoded: @escaping @Sendable () async -> Void,
+        publishBlocked: @escaping @Sendable (String) async -> Void
+    ) async -> FeedOutcome {
         let lastSample = LastSampleAt(monotonic())
 
-        await withTaskGroup(of: FeedOutcome.self) { group in
+        return await withTaskGroup(of: FeedOutcome.self) { group in
             // The feed task: one consumer, built here, consumed in order,
             // closed here — same single owner for all three.
-            group.addTask { [weak self, makeConsumer, monotonic] in
+            group.addTask {
                 var consumer: (any FrameConsumer)?
                 while !Task.isCancelled {
                     guard let sample = await feed.next() else {
@@ -376,20 +431,14 @@ final class TileViewModel {
                     lastSample.touch(monotonic())
                     switch outcome {
                     case .decoded:
-                        await MainActor.run { [weak self] in
-                            guard let self else { return }
-                            self.decodedCount += 1
-                            if self.chip != .live { self.setChip(.live) }
-                        }
+                        await publishDecoded()
                     case .skipped:
                         break
                     case .blocked(let sentence):
                         consumer?.close()
-                        await MainActor.run { [weak self] in
-                            self?.setChip(.blocked(sentence))
-                        }
+                        await publishBlocked(sentence)
                         await feed.finish()
-                        return .blocked
+                        return .blocked(sentence)
                     }
                 }
                 consumer?.close()
@@ -397,10 +446,10 @@ final class TileViewModel {
             }
             // The watchdog: reads one shared timestamp, trips on 8 s of
             // silence, and the ACK comes before the kill.
-            group.addTask { [monotonic, wait, streaming] in
+            group.addTask {
                 while !Task.isCancelled {
-                    await wait(Self.watchdogWindow)
-                    if lastSample.age(now: monotonic()) >= Self.staleAfter {
+                    await wait(watchdogWindow)
+                    if lastSample.age(now: monotonic()) >= staleAfter {
                         _ = await streaming.sampleCount(key: key)   // ack
                         await feed.finish()                        // kill
                         return .stale
@@ -411,13 +460,7 @@ final class TileViewModel {
 
             let outcome = await group.next() ?? .ended
             group.cancelAll()
-            if outcome == .stale {
-                // A blocked consumer's terminal sentence outranks stale:
-                // it already ended the feed, this one must not overwrite it.
-                if !isBlockedChip {
-                    setChip(.stale)
-                }
-            }
+            return outcome
         }
     }
 
@@ -426,7 +469,9 @@ final class TileViewModel {
         return false
     }
 
-    private enum FeedOutcome: Sendable { case ended, stale, blocked }
+    nonisolated private enum FeedOutcome: Sendable {
+        case ended, stale, blocked(String)
+    }
 
     /// Name it, wait the fixed cadence, loop. The guard is re-checked
     /// hub-side on every re-dial, so a rejection that lands meanwhile
