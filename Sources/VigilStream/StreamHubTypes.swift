@@ -46,7 +46,8 @@ public struct StreamKey: Hashable, Sendable, CustomStringConvertible {
 ///
 /// A frame's NAL units as one contiguous buffer: `Data` crosses an
 /// `AsyncStream` boundary cleanly, and a decoder seam wants "one access
-/// unit, in order", not a slice. 2.2's decoder consumes exactly this and
+/// unit, in order", not a slice. The units are DELIMITED, not concatenated
+/// — see `data`. 2.2's decoder consumes exactly this and
 /// nothing IPCamKit-specific, so the third-party type stops at this module's
 /// source adapter (`IPCamKitStreamSource`) and never enters the hub.
 ///
@@ -58,9 +59,11 @@ public struct Sample: Sendable {
     /// Codec as the device spells it (`h264`, `h265`) — the `StreamProfile.codec`
     /// string, so a consumer can pick a decoder without a second lookup.
     public var codec: String
-    /// The access unit: NAL units concatenated in decode order, raw — no
-    /// Annex-B start codes, no length prefixes (what IPCamKit emits is
-    /// what ships; a 2.2 decoder frames them as it needs).
+    /// The access unit, AVCC-framed: every NAL unit in decode order preceded
+    /// by its 4-byte big-endian length — no Annex-B start codes, no bare
+    /// concatenation (concatenated NALs have no recoverable boundary; 2.4
+    /// settled this). 2.2's `EncodedSample` takes these bytes verbatim as
+    /// `framing: .avcc`, so the app-side map is a byte copy.
     public var data: Data
     /// Source-defined timestamp, monotonic within one session.
     public var timestamp: Double
@@ -74,6 +77,27 @@ public struct Sample: Sendable {
         self.timestamp = timestamp
         self.isKeyframe = isKeyframe
     }
+}
+
+/// Writes NAL units AVCC-delimited: each preceded by its 4-byte big-endian
+/// length. The one framing `Sample.data` carries (see its `data` doc); the
+/// production adapter frames every frame through here so the contract holds
+/// by construction, and the boundary bytes are pinned by tests.
+///
+/// Deliberately a re-declaration of 2.2's private writer, not a link: the
+/// dependency direction of the project is stream → bytes → decode, and a
+/// five-line delimiter earns no import edge.
+func avccDelimit(_ nalus: [Data]) -> Data {
+    var data = Data()
+    for nalu in nalus {
+        let count = UInt32(nalu.count)
+        data.append(UInt8(truncatingIfNeeded: count >> 24))
+        data.append(UInt8(truncatingIfNeeded: count >> 16))
+        data.append(UInt8(truncatingIfNeeded: count >> 8))
+        data.append(UInt8(truncatingIfNeeded: count))
+        data.append(nalu)
+    }
+    return data
 }
 
 // MARK: - Errors
