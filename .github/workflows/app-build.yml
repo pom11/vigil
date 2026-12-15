@@ -72,3 +72,21 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGN_IDENTITY="" \
             CODE_SIGNING_REQUIRED=NO
+
+      - name: Test VigilMac
+        run: |
+          # Hosted unit tests (2.3): they run inside VigilMac.app's process
+          # via TEST_HOST/BUNDLE_LOADER — the same flags as the build step,
+          # verified to launch the host unsigned on arm64. The Keychain gate
+          # in this suite SKIPS here by design (no signing identity on
+          # GitHub-hosted runners, gate env/marker unset) — a skip is the
+          # honest signal, not a silent pass; see
+          # apps/Vigil/Tests/VigilMacTests/AppKeychainGateTests.swift.
+          xcodebuild test \
+            -project apps/Vigil/Vigil.xcodeproj \
+            -scheme VigilMac \
+            -destination 'platform=macOS' \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO

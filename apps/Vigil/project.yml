@@ -41,10 +41,44 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         SWIFT_VERSION: "6.0"
 
+  # Hosted unit tests: they run INSIDE VigilMac.app's process (TEST_HOST +
+  # BUNDLE_LOADER), which is what makes the 2.3 Keychain gate honest — a
+  # SecItem call there is charged to the app binary's own signing identity,
+  # not to a standalone xctest runner that never ships.
+  VigilMacTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - Tests/VigilMacTests
+    dependencies:
+      - target: VigilMac
+      - package: vigil
+        product: VigilCore
+    settings:
+      base:
+        SWIFT_VERSION: "6.0"
+        GENERATE_INFOPLIST_FILE: YES
+        BUNDLE_LOADER: "$(TEST_HOST)"
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/VigilMac.app/Contents/MacOS/VigilMac"
+
 schemes:
   # Explicit shared scheme so `xcodebuild -scheme VigilMac` in CI is
-  # deterministic and never depends on auto-scheme naming.
+  # deterministic and never depends on auto-scheme naming. The test action
+  # is why `xcodebuild test -scheme VigilMac` works at all; CI runs it.
+  # The Keychain gate SKIPS under this scheme (its env var is unset) — CI
+  # has no signing identity, and an opt-out must be a skip, not a red.
   VigilMac:
     build:
       targets:
         VigilMac: all
+        VigilMacTests: [test]
+    test:
+      targets:
+        - VigilMacTests
+
+# No extra "gate" scheme: xcodegen 2.49 cannot emit TestAction
+# environmentVariables (measured — the generated XML has none), and a macOS
+# hosted test inherits neither the shell environment nor extra argv from
+# xcodebuild (measured, Xcode 27.2). The Keychain gate is therefore toggled
+# by a marker file the operator touches by hand — see
+# Tests/VigilMacTests/AppKeychainGateTests.swift for the exact commands.
