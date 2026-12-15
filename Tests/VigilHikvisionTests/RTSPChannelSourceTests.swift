@@ -67,15 +67,16 @@ final class SweptSlots: RTSPSlotProbing, @unchecked Sendable {
 
     func describe(base: String, streamID: String, username: String,
                   password: String, timeout: TimeInterval) async throws
-        -> StreamProfile {
+        -> ProbedSlot {
         record(streamID, password)
         switch answers[streamID] ?? fallback {
         case .profile(let codec, let width, let height):
             // The role a real SDP would be read as: the id's own suffix, which
             // is what the production probe does with `IPCamKitSlotProbe`.
-            return StreamProfile(id: streamID,
-                                 role: RTSPProbe.roleSuffix(of: Int(streamID) ?? 0),
-                                 codec: codec, width: width, height: height, fps: 0)
+            return ProbedSlot(profile: StreamProfile(
+                id: streamID,
+                role: RTSPProbe.roleSuffix(of: Int(streamID) ?? 0),
+                codec: codec, width: width, height: height, fps: 0))
         case .empty:
             throw RTSPSlotError.emptySlot
         case .authRejected:

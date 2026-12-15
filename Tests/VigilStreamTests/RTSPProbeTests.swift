@@ -86,7 +86,7 @@ final class AnswerSheet: RTSPSlotProbing, @unchecked Sendable {
     }
 
     func describe(base: String, streamID: String, username: String,
-                  password: String, timeout: TimeInterval) async throws -> StreamProfile {
+                  password: String, timeout: TimeInterval) async throws -> ProbedSlot {
         let arrival = recordArrival(base, streamID, username, password)
 
         if arrival >= holdFrom {
@@ -97,9 +97,10 @@ final class AnswerSheet: RTSPSlotProbing, @unchecked Sendable {
 
         switch answer {
         case .profile(let codec, let width, let height):
-            return StreamProfile(id: streamID,
-                                 role: RTSPProbe.roleSuffix(of: Int(streamID) ?? 0),
-                                 codec: codec, width: width, height: height, fps: 0)
+            return ProbedSlot(profile: StreamProfile(
+                id: streamID,
+                role: RTSPProbe.roleSuffix(of: Int(streamID) ?? 0),
+                codec: codec, width: width, height: height, fps: 0))
         case .empty: throw RTSPSlotError.emptySlot
         case .authRejected: throw RTSPSlotError.authRejected
         case .timeout: throw RTSPSlotError.timeout
@@ -413,8 +414,8 @@ final class RTSPProbeTests: XCTestCase {
 
     func testChannelsGroupInDeviceOrder() {
         let profiles = [
-            "302": StreamProfile(id: "302", role: .sub, codec: "h265", width: 640, height: 360, fps: 0),
-            "101": StreamProfile(id: "101", role: .main, codec: "h264", width: 1920, height: 1080, fps: 0),
+            "302": ProbedSlot(profile: StreamProfile(id: "302", role: .sub, codec: "h265", width: 640, height: 360, fps: 0)),
+            "101": ProbedSlot(profile: StreamProfile(id: "101", role: .main, codec: "h264", width: 1920, height: 1080, fps: 0)),
         ]
         let channels = RTSPProbe.channels(slots: 6, profiles: profiles)
         XCTAssertEqual(channels.map(\.number), [1, 3], "grouped, and sorted by channel")

@@ -113,12 +113,12 @@ private struct VideoFrames: AsyncIteratorProtocol {
         while true {
             guard let item = try await base.next() else { return nil }
             if case .video(let frame) = item {
-                // IPCamKit hands raw NAL units (no start codes); we
-                // concatenate them in order and say so — the 2.2 decoder
-                // wants exactly "one access unit's NALs, in order".
-                var data = Data()
-                for nalu in frame.nalus { data.append(nalu) }
-                return Sample(codec: codec, data: data,
+                // IPCamKit hands raw NAL units (no start codes); we DELIMIT
+                // them AVCC-style (4-byte big-endian length per NAL) rather
+                // than concatenate them — bare concatenation has no
+                // recoverable NAL boundary, and 2.2's decoder requires a
+                // framing it can split. `Sample.data` documents this shape.
+                return Sample(codec: codec, data: avccDelimit(frame.nalus),
                               timestamp: frame.timestamp,
                               isKeyframe: frame.isKeyframe)
             }

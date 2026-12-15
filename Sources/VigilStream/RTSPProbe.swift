@@ -28,6 +28,54 @@ import VigilCore
 
 // MARK: - Output
 
+/// One slot's SDP parameter sets, as bare NAL units — the bytes a
+/// `VideoToolbox` format description is built from.
+///
+/// IPCamKit has already base64-decoded the SDP's `sprop-*` fields; carrying
+/// raw NALs (rather than re-spelling them as base64) keeps the whole path
+/// byte-honest: 2.2's `SDPParameterSets.formatDescription(codec:parameterSets:)`
+/// takes exactly this element type and order, and a base64 round-trip would
+/// add a decode that proves nothing.
+///
+/// `vps` is H.265 only. A stream decoded before its format description
+/// exists is exactly the failure 2.2 designed `awaitingKeyframe` against —
+/// consumers read the sets from a probe, not from frames.
+public struct StreamParameterSets: Equatable, Sendable {
+    /// The SDP's `sprop-vps`, when it carried one; H.265 devices do, H.264
+    /// devices never do.
+    public var vps: Data?
+    /// The SDP's `sprop-sps`.
+    public var sps: Data
+    /// The SDP's `sprop-pps`.
+    public var pps: Data
+
+    /// Sets in the order VideoToolbox takes them: `[VPS?, SPS, PPS]` —
+    /// the same order 2.2's `SDPParameterSets.h265ParameterSets` assembles.
+    public var ordered: [Data] {
+        vps.map { [$0, sps, pps] } ?? [sps, pps]
+    }
+
+    public init(vps: Data? = nil, sps: Data, pps: Data) {
+        self.vps = vps
+        self.sps = sps
+        self.pps = pps
+    }
+}
+
+/// One slot's DESCRIBE answer: what the stream is, and — when the SDP
+/// carried them — the parameter sets to build a decoder with.
+public struct ProbedSlot: Equatable, Sendable {
+    public var profile: StreamProfile
+    /// `nil` when the SDP named no SPS/PPS — the same honest "not
+    /// described" that keeps a missing resolution a nil instead of a 0x0.
+    public var parameterSets: StreamParameterSets?
+
+    public init(profile: StreamProfile, parameterSets: StreamParameterSets? = nil) {
+        self.profile = profile
+        self.parameterSets = parameterSets
+    }
+}
+
 /// One channel of an RTSP-only device, as the sweep found it.
 ///
 /// The two slots are separate because a device can serve one and 404 the other:
@@ -40,6 +88,12 @@ public struct ProbedChannel: Equatable, Sendable {
     public var main: StreamProfile?
     /// The channel's sub stream (`<n>02`), or nil when that slot is empty.
     public var sub: StreamProfile?
+    /// The main slot's SDP parameter sets, when its SDP carried them.
+    /// A consumer builds its `formatDescription` from these before
+    /// decoding a live session of this slot.
+    public var mainParameterSets: StreamParameterSets?
+    /// The sub slot's, same contract.
+    public var subParameterSets: StreamParameterSets?
     /// True when neither slot answered: an empty NVR input.
     ///
     /// This is a STATE, never an error. A sweep that returns an empty channel
@@ -47,10 +101,14 @@ public struct ProbedChannel: Equatable, Sendable {
     /// there.
     public var empty: Bool { main == nil && sub == nil }
 
-    public init(number: Int, main: StreamProfile?, sub: StreamProfile?) {
+    public init(number: Int, main: StreamProfile?, sub: StreamProfile?,
+                mainParameterSets: StreamParameterSets? = nil,
+                subParameterSets: StreamParameterSets? = nil) {
         self.number = number
         self.main = main
         self.sub = sub
+        self.mainParameterSets = mainParameterSets
+        self.subParameterSets = subParameterSets
     }
 }
 
@@ -130,11 +188,17 @@ public enum RTSPSlotError: Error, Equatable, Sendable {
 public protocol RTSPSlotProbing: Sendable {
     /// Describe the stream at `<base>/Streaming/Channels/<streamID>`.
     ///
+    /// The answer carries the SDP's parameter sets when the SDP had them:
+    /// this request is the only place in the project that sees them
+    /// honestly (a live session surfaces the same sets in band, late and
+    /// per-frame), and a decoder's `formatDescription` is built from them.
+    ///
     /// - Throws: `RTSPSlotError.emptySlot` for a 404, `.authRejected` when a
     ///   fresh challenge refused the credential, `.timeout` when nothing
     ///   answered, anything else when the answer makes no sense.
     func describe(base: String, streamID: String, username: String,
-                  password: String, timeout: TimeInterval) async throws -> StreamProfile
+                  password: String, timeout: TimeInterval) async throws
+        -> ProbedSlot
 }
 
 /// The production slot probe: IPCamKit, used for two requests and nothing else.
@@ -149,7 +213,7 @@ public struct IPCamKitSlotProbe: RTSPSlotProbing {
 
     public func describe(base: String, streamID: String, username: String,
                          password: String, timeout: TimeInterval) async throws
-        -> StreamProfile {
+        -> ProbedSlot {
         let session = RTSPClientSession(
             url: "\(base)/Streaming/Channels/\(streamID)",
             // The credential goes to the request, never into the URL: a URL is
@@ -174,7 +238,7 @@ public struct IPCamKitSlotProbe: RTSPSlotProbing {
     /// session open on a device: an NVR with a dozen live slots is not a device
     /// you leak half-open sessions on.
     private func run(_ session: RTSPClientSession, streamID: String) async throws
-        -> StreamProfile {
+        -> ProbedSlot {
         let description: SessionDescription
         do {
             description = try await session.start()
@@ -186,7 +250,22 @@ public struct IPCamKitSlotProbe: RTSPSlotProbing {
             throw error
         }
         await session.stop()
-        return try IPCamKitSlotProbe.profile(streamID: streamID, description)
+        let profile = try IPCamKitSlotProbe.profile(streamID: streamID, description)
+        // The parameter sets ride out with the profile, read from the same
+        // SDP the resolution was read from — one DESCRIBE, both facts.
+        return ProbedSlot(
+            profile: profile,
+            parameterSets: description.video.flatMap {
+                IPCamKitSlotProbe.parameterSets(vps: $0.vps, sps: $0.sps, pps: $0.pps)
+            })
+    }
+
+    /// The SDP's `sprop-*` fields, taken as-is: nil when the SDP carried no
+    /// SPS or no PPS. Missing sets stay missing — an empty or invented set
+    /// becomes a decoder that builds and then decodes nothing.
+    static func parameterSets(vps: Data?, sps: Data?, pps: Data?) -> StreamParameterSets? {
+        guard let sps, let pps else { return nil }
+        return StreamParameterSets(vps: vps, sps: sps, pps: pps)
     }
 
     /// The codec and resolution, as IPCamKit read them out of the device's own
@@ -399,15 +478,15 @@ enum SlotAnswer: Sendable {
 /// each assume they won.
 private final class OnceResume: @unchecked Sendable {
     private let lock = NSLock()
-    private var pending: CheckedContinuation<StreamProfile, Error>?
+    private var pending: CheckedContinuation<ProbedSlot, Error>?
 
-    init(_ pending: CheckedContinuation<StreamProfile, Error>) {
+    init(_ pending: CheckedContinuation<ProbedSlot, Error>) {
         self.pending = pending
     }
 
     /// True when this call was the one that resumed — its caller owns any side
     /// effect that belongs to winning.
-    func resume(with result: Result<StreamProfile, Error>) -> Bool {
+    func resume(with result: Result<ProbedSlot, Error>) -> Bool {
         lock.lock()
         let cont = pending
         pending = nil
@@ -478,10 +557,10 @@ public struct RTSPProbe: Sendable {
     func sweep(device: DeviceConfig, base: String, username: String, password: String,
                guard lockout: LockoutGuard) async throws -> [ProbedChannel] {
         let total = max(0, device.maxChannels) * 2
-        var profiles: [String: StreamProfile] = [:]
+        var profiles: [String: ProbedSlot] = [:]
         let decision = DecisionGate()
 
-        try await withThrowingTaskGroup(of: (String, StreamProfile?).self) { group in
+        try await withThrowingTaskGroup(of: (String, ProbedSlot?).self) { group in
             var launched = 0
             var reaped = 0
             // Never more than `Self.maxInFlight` added without one reaped, so
@@ -511,7 +590,7 @@ public struct RTSPProbe: Sendable {
     /// One slot, with the decision gate in front of the request.
     private func attempt(streamID: String, base: String, deviceID: String,
                          username: String, password: String, gate: DecisionGate,
-                         lockout: LockoutGuard) async throws -> StreamProfile? {
+                         lockout: LockoutGuard) async throws -> ProbedSlot? {
         if await gate.enter() == .stop {
             // Turned away before the socket, by the gate the first rejection
             // closed. Not an error of its own: the sweep's failure is the
@@ -569,10 +648,10 @@ public struct RTSPProbe: Sendable {
     /// returned from `start()`, IPCamKit stops a released session by itself.
     private static func bounded(
         _ seconds: TimeInterval,
-        work: @escaping @Sendable () async throws -> StreamProfile
-    ) async throws -> StreamProfile {
+        work: @escaping @Sendable () async throws -> ProbedSlot
+    ) async throws -> ProbedSlot {
         try await withCheckedThrowingContinuation {
-            (cont: CheckedContinuation<StreamProfile, Error>) in
+            (cont: CheckedContinuation<ProbedSlot, Error>) in
             let settled = OnceResume(cont)
             let child = Task { try await work() }
             let deadline = Task {
@@ -631,8 +710,8 @@ public struct RTSPProbe: Sendable {
     /// does not exist", and this does not invent a row for a gap it cannot
     /// name.
     static func channels(slots: Int,
-                         profiles: [String: StreamProfile]) -> [ProbedChannel] {
-        var grouped: [Int: (main: StreamProfile?, sub: StreamProfile?)] = [:]
+                         profiles: [String: ProbedSlot]) -> [ProbedChannel] {
+        var grouped: [Int: (main: ProbedSlot?, sub: ProbedSlot?)] = [:]
         for slot in 0..<max(0, slots) {
             let id = streamID(slot: slot)
             guard let profile = profiles[id], let number = Int(id) else { continue }
@@ -644,8 +723,13 @@ public struct RTSPProbe: Sendable {
             }
             grouped[channelNumber(of: number)] = entry
         }
-        return grouped.keys.sorted().map {
-            ProbedChannel(number: $0, main: grouped[$0]?.main, sub: grouped[$0]?.sub)
+        return grouped.keys.sorted().map { number in
+            let entry = grouped[number]
+            return ProbedChannel(number: number,
+                                 main: entry?.main?.profile,
+                                 sub: entry?.sub?.profile,
+                                 mainParameterSets: entry?.main?.parameterSets,
+                                 subParameterSets: entry?.sub?.parameterSets)
         }
     }
 
