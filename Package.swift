@@ -10,6 +10,11 @@ let package = Package(
         .executable(name: "vigil", targets: ["vigil"]),
         .library(name: "VigilCore", targets: ["VigilCore"]),
         .library(name: "VigilTestKit", targets: ["VigilTestKit"]),
+        // 2.4: apps/Vigil is a separate package and can only link PRODUCTS.
+        // Without these two the live-tile app cannot see the StreamHub
+        // (2.1) or the decoder (2.2) at all.
+        .library(name: "VigilStream", targets: ["VigilStream"]),
+        .library(name: "VigilDecode", targets: ["VigilDecode"]),
     ],
     dependencies: [
         // Linked from Phase 2 on; declared now per the plan.
