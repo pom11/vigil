@@ -47,6 +47,12 @@ final class CredentialImportModel {
     /// interpolated into an error, a log, or `state`.
     var pendingSecret: String = ""
 
+    /// Whether the import dialog is open. Lives HERE, not as view `@State`,
+    /// because the rule that closes it — only a save that WORKED may dismiss
+    /// the dialog — is model law, not a view decision (2.4c review: a view
+    /// that closed on failure hid the error sentence it existed to show).
+    var importDialogShown = false
+
     private let store: any SecretStore
 
     init(deviceId: String, store: any SecretStore) {
@@ -67,29 +73,62 @@ final class CredentialImportModel {
         }
     }
 
-    /// Save, then — and only then — show imported. Success is decided by
+    /// Save, then — and only then — report success. Success is decided by
     /// the store returning without throwing; no read-back, no re-parse, no
     /// second opinion. On failure the old state stands corrected to
     /// `.unavailable`, so `canWatch` flips false exactly when the write
     /// that enables it failed.
-    func savePendingSecret() {
+    ///
+    /// The return value is the dialog's close condition: `true` ONLY for a
+    /// non-empty write the store accepted. An empty submission is not a
+    /// save attempt and answers `false` — the dialog has nothing to show
+    /// but the field the operator still has to fill.
+    @discardableResult
+    func savePendingSecret() -> Bool {
         let secret = pendingSecret
         pendingSecret = ""   // the typed value leaves this object HERE, now
         guard !secret.isEmpty else {
             refresh()   // an empty submission is not a save attempt
-            return
+            return false
         }
         do {
             try store.setPassword(secret, for: deviceId)
             state = .imported
+            return true
         } catch {
             state = .unavailable(Self.message(for: error))
+            return false
         }
     }
 
     /// Forget the typed value without saving — dialog cancelled.
     func cancelPendingSecret() {
         pendingSecret = ""
+    }
+
+    // MARK: - Dialog law (2.4c): a failed save keeps the dialog open
+
+    /// Open the import dialog. Stale typing never survives a re-open.
+    func openDialog() {
+        cancelPendingSecret()
+        importDialogShown = true
+    }
+
+    /// Cancel: discard the typed value and close. Closing on cancel is not
+    /// the save law — nothing was claimed, nothing has to be visible.
+    func cancelDialog() {
+        cancelPendingSecret()
+        importDialogShown = false
+    }
+
+    /// The Save button's one action. THE rule, in code: the dialog closes
+    /// only when the write actually landed, so a refused Keychain keeps
+    /// its sentence on screen — the operator sees the failure, retries,
+    /// or gives up, instead of staring at a silently-dismissed dialog.
+    func saveFromDialog() {
+        if savePendingSecret() {
+            importDialogShown = false
+        }
     }
 
     /// The one error → sentence mapping for this surface. `SecretStoreError`

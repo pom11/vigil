@@ -24,20 +24,20 @@ final class TileRuntimeTests: XCTestCase {
         XCTAssertFalse(tile.isWatching)
     }
 
-    func testImportedDeviceSurfacesTheUnwiredGapSentence() async {
+    func testImportedDeviceWiresTheRealHubNotAGap() {
+        // 2.4c retired the gap sentence: the runtime's production path
+        // is a real `StreamHub` now, so this proof shrank to assembly.
+        // `begin()` on an imported device would resolve a plan through
+        // the REAL probe — a dial no test of this file may issue — so
+        // what stays pinned is the half that needs no wire: nothing is
+        // watched, nothing is resolved, before anyone asks.
         let store = MemorySecretStore()
         try? store.setPassword("stored-before-any-wire", for: testDevice().id)
         let runtime = TileRuntime()
         let tile = runtime.tile(for: testDevice(), secrets: store)
 
-        tile.begin()
-        let surfaced = await vigilWaitUntil("gap visible", timeout: 1.0) {
-            if case .blocked(let why) = tile.chip {
-                return why == UnwiredTileStreaming.defaultReason
-            }
-            return false
-        }
-        XCTAssertTrue(surfaced, "history: \(tile.chipHistory)")
+        XCTAssertFalse(tile.isWatching)
+        XCTAssertNil(tile.plan, "a constructed tile resolved a plan it was never asked for")
     }
 
     /// One device, one tile: re-selecting must not fork a second state

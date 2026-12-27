@@ -1,19 +1,6 @@
 import Foundation
 import VigilCore
-
-/// A stand-in profile for the 2.4b wiring, and an honest lie-free one:
-/// the real profile of a tile comes from a probe (`RTSPProbe` ->
-/// `ProbedChannel`), and the app has no probe path yet — that is 2.5's
-/// selection work, not this card's. It is provably inert today because
-/// the build's only `TileStreaming` is `UnwiredTileStreaming`, which
-/// throws before reading anything: no request, no URL, no socket is
-/// ever built from these fields. When real streaming wires up, the
-/// profile arrives with the selection UI and this constant dies.
-enum TilePlaceholderProfile {
-    static let value = StreamProfile(
-        id: "1", role: .sub, codec: "h264", width: 640, height: 360, fps: 15
-    )
-}
+import VigilStream
 
 /// The app's tile factory: one `TileViewModel` per configured device,
 /// created on first selection, kept for the window's lifetime.
@@ -23,36 +10,58 @@ enum TilePlaceholderProfile {
 /// mutation observed here would re-render the detail pane on every
 /// first-open, for nothing.
 ///
-/// The two production dependencies of THIS build are named at their
-/// construction, in one visible place: `UnwiredTileStreaming` (start
-/// throws the gap sentence — no session exists until the
-/// `VigilStream` product links) and `WaitingDecodeConsumer` (first
-/// sample reports the decode gap). Both are designed states, both
-/// surface as chip sentences, and swapping either for its real
-/// implementation changes nothing in this file's callers.
+/// 2.4c composition: the real three, wired in one visible place and
+/// nowhere else —
+///   * `StreamHub` (2.1) behind `HubTileStreaming`: one hub for the
+///     whole app, built on first tile with the SAME `SecretStore` the
+///     import flow writes (one credential identity) and the process
+///     `LockoutGuard.shared` — the hub's documented lockout-parity
+///     wiring: an app-observed refusal is written where the CLI finds
+///     it, and one the CLI wrote stops these dials too;
+///   * `RTSPProbePlanProvider` (the probe → `TilePlan` path): a
+///     production `RTSPProbe` sweep per Watch, the tile's profile and
+///     the decoder's parameter sets both answered by the device, never
+///     by a placeholder;
+///   * `makeVigilConsumer`: the real 2.2 decoder per plan, decoding
+///     into each tile's `DecodedFrameRelay`, drawn by that tile's
+///     `TileSurfacePresenter`.
 ///
 /// Stop discipline: `end()` is the user's Stop button. Switching
-/// selection does NOT stop a tile — today nothing is dialable, and
-/// killing a live session on a sidebar click would be a policy card
-/// of its own (window-close teardown lands with the real wiring).
+/// selection does NOT stop a tile — killing a live session on a sidebar
+/// click is 2.5's window-close teardown policy card, deliberately not
+/// started here.
 @MainActor
 final class TileRuntime {
     private var tiles: [String: TileViewModel] = [:]
 
-    private let streaming = UnwiredTileStreaming()
+    /// One hub for the app, built on first tile. The store it gets is
+    /// the store it keeps — `DeviceListModel.secrets` is a single
+    /// identity for the process, and a second one here would be a
+    /// second Keychain story.
+    private var hub: StreamHub?
 
     /// The tile for `device`, created on first call. `secrets` is
     /// `DeviceListModel.secrets` — the app's own store, passed through
-    /// unchanged so the import flow and a future hub see one identity.
+    /// unchanged so the import flow and the hub see one identity.
     func tile(for device: DeviceConfig, secrets: any SecretStore) -> TileViewModel {
         if let existing = tiles[device.id] { return existing }
+        let hub: StreamHub
+        if let built = self.hub {
+            hub = built
+        } else {
+            // The production source factory: every attempt gets a fresh
+            // IPCamKit source, exactly as the CLI's 1.6c wiring does.
+            hub = StreamHub(secrets: secrets, lockout: .shared,
+                            makeSource: { IPCamKitStreamSource() })
+            self.hub = hub
+        }
         let credentials = CredentialImportModel(deviceId: device.id, store: secrets)
         let tile = TileViewModel(
             device: device,
-            profile: TilePlaceholderProfile.value,
             credentials: credentials,
-            streaming: streaming,
-            makeConsumer: { WaitingDecodeConsumer() }
+            plans: RTSPProbePlanProvider(secrets: secrets, lockout: .shared),
+            streaming: HubTileStreaming(hub: hub),
+            makeConsumer: makeVigilConsumer(plan:frames:)
         )
         tiles[device.id] = tile
         return tile
