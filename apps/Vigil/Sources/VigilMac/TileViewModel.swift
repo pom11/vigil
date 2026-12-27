@@ -169,11 +169,19 @@ final class TileViewModel {
     private(set) var rearms = 0
 
     let device: DeviceConfig
-    let profile: StreamProfile
+    /// The probe's answer for this Watch, once resolved: the profile the
+    /// dials use and the parameter sets the decoder is described from.
+    /// 2.4c law: it comes from the probe, never from a placeholder.
+    private(set) var plan: TilePlan?
+    /// The one decoded frame this tile's surface may draw. Owned here
+    /// because one tile is one mailbox: the pump writes it, the
+    /// presenter reads it, nothing else gets a handle.
+    let frames = DecodedFrameRelay()
     let credentials: CredentialImportModel
 
     private let streaming: any TileStreaming
-    private let makeConsumer: @Sendable () -> any FrameConsumer
+    private let plans: any TilePlanProviding
+    private let makeConsumer: @Sendable (TilePlan, DecodedFrameRelay) -> any FrameConsumer
     private let monotonic: @Sendable () -> TimeInterval
     private let wait: @Sendable (TimeInterval) async -> Void
 
@@ -184,15 +192,15 @@ final class TileViewModel {
     private var generation = 0
 
     init(device: DeviceConfig,
-         profile: StreamProfile,
          credentials: CredentialImportModel,
+         plans: any TilePlanProviding,
          streaming: any TileStreaming,
-         makeConsumer: @escaping @Sendable () -> any FrameConsumer,
+         makeConsumer: @escaping @Sendable (TilePlan, DecodedFrameRelay) -> any FrameConsumer,
          monotonic: (@Sendable () -> TimeInterval)? = nil,
          wait: (@Sendable (TimeInterval) async -> Void)? = nil) {
         self.device = device
-        self.profile = profile
         self.credentials = credentials
+        self.plans = plans
         self.streaming = streaming
         self.makeConsumer = makeConsumer
         self.monotonic = monotonic ?? TileViewModel.uptimeSeconds
@@ -276,14 +284,50 @@ final class TileViewModel {
     // MARK: - The loop
 
     private func runLoop(generation gen: Int) async {
+        // The plan survives this Watch but never a new one: re-dialing a
+        // resolved profile is a retry, re-probing the device on every
+        // re-arm is device load and a policy card of its own.
+        var resolvedPlan: TilePlan?
         while !Task.isCancelled {
             guard stillCurrent(gen) else { return }
+
+            // ---- 0. plan: the probe answers before the dial (2.4c) ----
+            let plan: TilePlan
+            if let resolved = resolvedPlan {
+                plan = resolved
+            } else {
+                do {
+                    plan = try await plans.plan(for: device)
+                } catch let error as TileStartError {
+                    // The plan's taxonomy is the connect's taxonomy, by
+                    // the seam's contract: same four answers, same chips.
+                    switch error {
+                    case .credentialRejected:
+                        setChip(.locked)          // refusal, guard-written, terminal
+                        return
+                    case .missingCredential:
+                        setChip(.notImported)
+                        return
+                    case .invalidConfig(_, let detail):
+                        setChip(.blocked(detail))
+                        return
+                    case .transient:
+                        await transientFailure()
+                        continue
+                    }
+                } catch {
+                    await transientFailure()
+                    continue
+                }
+                resolvedPlan = plan
+                self.plan = plan
+            }
 
             // ---- 1. connect (the hub's first-connect contract, #37) ----
             setChip(.connecting)
             let feed: any TileFeed
             do {
-                feed = try await streaming.start(device: device, profile: profile)
+                feed = try await streaming.start(device: device, profile: plan.profile)
             } catch let error as DeviceError {
                 if case .credentialRejected = error {
                     setChip(.locked)          // THE terminal exit, forever.
@@ -331,7 +375,7 @@ final class TileViewModel {
             activeFeed = feed
 
             // ---- 2. feed + watchdog (one pass per session) ----
-            await runFeed(feed, generation: gen)
+            await runFeed(feed, plan: plan, generation: gen)
 
             // ---- 3. session ended: re-arm, or retire ----
             if case .blocked = chip { return }   // consumer's terminal word
@@ -359,11 +403,13 @@ final class TileViewModel {
     /// `MainActor.run` bodies — touch view-model state. They share exactly
     /// one value with the pump, `LastSampleAt`, which is lock-guarded and
     /// never held across an await.
-    private func runFeed(_ feed: any TileFeed, generation gen: Int) async {
-        let key = TileStreamKey(deviceId: device.id, streamId: profile.id)
+    private func runFeed(_ feed: any TileFeed, plan: TilePlan, generation gen: Int) async {
+        let key = TileStreamKey(deviceId: device.id, streamId: plan.profile.id)
         let outcome = await Self.pump(
             feed: feed,
             key: key,
+            plan: plan,
+            frames: frames,
             makeConsumer: makeConsumer,
             monotonic: monotonic,
             wait: wait,
@@ -404,7 +450,9 @@ final class TileViewModel {
     nonisolated private static func pump(
         feed: any TileFeed,
         key: TileStreamKey,
-        makeConsumer: @escaping @Sendable () -> any FrameConsumer,
+        plan: TilePlan,
+        frames: DecodedFrameRelay,
+        makeConsumer: @escaping @Sendable (TilePlan, DecodedFrameRelay) -> any FrameConsumer,
         monotonic: @escaping @Sendable () -> TimeInterval,
         wait: @escaping @Sendable (TimeInterval) async -> Void,
         streaming: any TileStreaming,
@@ -423,7 +471,7 @@ final class TileViewModel {
                         consumer?.close()
                         return .ended
                     }
-                    if consumer == nil { consumer = makeConsumer() }
+                    if consumer == nil { consumer = makeConsumer(plan, frames) }
                     let outcome = consumer!.consume(sample)
                     // Sample arrival refreshes the watchdog even when the
                     // sample itself is skipped — staleness is about the

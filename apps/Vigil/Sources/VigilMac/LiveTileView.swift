@@ -21,7 +21,7 @@ struct LiveTileView: View {
 
     var body: some View {
         VStack(spacing: 10) {
-            TileSurfaceView()
+            TileSurfaceView(frames: model.frames)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .clipShape(RoundedRectangle(cornerRadius: 6))
                 .accessibilityLabel("Video surface for \(model.device.id)")
