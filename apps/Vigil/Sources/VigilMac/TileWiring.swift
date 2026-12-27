@@ -20,6 +20,13 @@ enum TileStartError: Error, Equatable, Sendable {
     /// Anything worth a re-dial later (a dead source, an unreachable
     /// route): the hub's non-refusal class.
     case transient(reason: String)
+    /// 2.5 (1.16): the app-wide session budget is already spent — the
+    /// hub itself has no cap (verified at a861368), so this is the
+    /// app-side ceiling's word, thrown by `BudgetedTileStreaming`
+    /// BEFORE any hub hop. Not `transient` on purpose: an auto-retry of
+    /// a full wall is a retry storm against a fixed condition; the fix
+    /// is an operator stopping a session, so the tile surfaces `.blocked`.
+    case tooManySessions(deviceId: String, maxLive: Int)
 }
 
 /// Wiring-level refusal: the tile is correctly assembled but a piece it

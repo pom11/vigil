@@ -252,18 +252,23 @@ final class TileViewModel {
         }
     }
 
-    /// Stop watching NOW and release the session (2.4's stop-on-close):
-    /// the loop exits at its next generation check, the active feed is
-    /// finished, the hub drops the session at zero consumers.
+    /// Stop watching NOW and release THIS tile's session.
+    ///
+    /// 2.5 corrected the scope: 2.4b's `stopAll()` after the feed
+    /// release was belt-and-braces for a single-tile detail pane, but
+    /// on a wall one cell's Stop button must not kill every other
+    /// cell — `feed.finish()` is already a complete release (the hub
+    /// drops the session at zero consumers, `StreamSubscription.finish`
+    /// → `hub.release`). `stopAll` stays on the seam for app teardown
+    /// (the wall's window-close path is its only remaining caller).
     func end() {
         generation += 1
         loopTask?.cancel()
         loopTask = nil
         let feed = activeFeed
         activeFeed = nil
-        Task { [streaming] in
+        Task { [feed] in
             await feed?.finish()
-            await streaming.stopAll()
         }
         refreshCredentials()   // back to the honest resting chip
     }
@@ -314,6 +319,14 @@ final class TileViewModel {
                     case .transient:
                         await transientFailure()
                         continue
+                    case .tooManySessions:
+                        // Not this seam's word (the budget guards the
+                        // CONNECT, not the plan) — same reading if a
+                        // provider ever borrows it: fixed condition,
+                        // sentence, terminal.
+                        setChip(.blocked("the wall is at its session limit — "
+                                         + "stop a session before adding this one"))
+                        return
                     }
                 } catch {
                     await transientFailure()
@@ -356,6 +369,14 @@ final class TileViewModel {
                 case .transient:
                     await transientFailure()
                     continue
+                case .tooManySessions(let deviceId, let maxLive):
+                    // The budget is fixed until an operator frees a
+                    // session — readable sentence, terminal, no retry
+                    // storm (see `TileStartError.tooManySessions`).
+                    setChip(.blocked("the wall is already watching \(maxLive) "
+                                     + "streams — stop one before watching "
+                                     + "'\(deviceId)'"))
+                    return
                 }
             } catch let error as TileWiringError {
                 // Designed wiring state (this build cannot stream): the
