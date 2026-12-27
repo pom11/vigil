@@ -56,7 +56,12 @@ final class TileSurfacePresenter: NSObject, MTKViewDelegate {
     let device: MTLDevice?
 
     private let commandQueue: MTLCommandQueue?
-    private let frames: DecodedFrameRelay
+    /// The relay this presenter draws from. A `var` on purpose: the 2.5
+    /// surface pool reuses one presenter (and its pipeline/texture
+    /// setup) across device changes — `bind(frames:)` is the re-point,
+    /// and the one-time work in `init` is exactly why the card forbids
+    /// recreating surfaces per re-assignment.
+    private var frames: DecodedFrameRelay
     private weak var view: MTKView?
 
     private let pipelineState: MTLRenderPipelineState?
@@ -100,9 +105,30 @@ final class TileSurfacePresenter: NSObject, MTKViewDelegate {
 
         super.init()
 
-        // Pump -> main, the relay's whole job: the handler runs on the
-        // pump task, so it must only hop — the view touch is main-actor
-        // law (`MTKView` is UI-actor), and a Task is exactly the hop.
+        installArrivedHandler()
+    }
+
+    /// 2.5's reuse hook: point this presenter at a different tile's
+    /// mailbox, keeping everything expensive (device, queue, pipeline,
+    /// texture cache, the `MTKView` itself) exactly where it is.
+    ///
+    /// The PREVIOUS relay's arrived-handler is cleared first — a
+    /// re-pointed presenter must not be woken by a detached tile, and
+    /// a `TileRuntime` keeps old tiles alive, so a lingering handler
+    /// would be a redraw source with no visible owner.
+    func bind(frames newFrames: DecodedFrameRelay) {
+        guard newFrames !== frames else { return }
+        frames.setArrivedHandler(nil)
+        frames = newFrames
+        installArrivedHandler()
+    }
+
+    /// The one handler install, shared by `init` and `bind`.
+    ///
+    /// Pump -> main, the relay's whole job: the handler runs on the
+    /// pump task, so it must only hop — the view touch is main-actor
+    /// law (`MTKView` is UI-actor), and a Task is exactly the hop.
+    private func installArrivedHandler() {
         frames.setArrivedHandler { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self, let view = self.view else { return }
