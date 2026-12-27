@@ -12,14 +12,15 @@ final class TileViewModelTests: XCTestCase {
     private func makeModel(streaming: any TileStreaming,
                            store: any SecretStore,
                            consumer: any FrameConsumer = DecodeAllConsumer(),
+                           plans: any TilePlanProviding? = nil,
                            monotonic: FakeMonotonic) -> TileViewModel {
         let credentials = CredentialImportModel(deviceId: testDevice().id, store: store)
         let model = TileViewModel(
             device: testDevice(),
-            profile: testProfile(),
             credentials: credentials,
+            plans: plans ?? FakePlans(outcomes: [.plan(testPlan())], log: EventLog()),
             streaming: streaming,
-            makeConsumer: { consumer },
+            makeConsumer: { _, _ in consumer },
             monotonic: { monotonic.get() },
             wait: fastWait()
         )
@@ -208,18 +209,22 @@ final class TileViewModelTests: XCTestCase {
                        "a blocked consumer triggered another dial")
     }
 
-    // 7. The wiring gap of THIS build is a visible sentence, not a
-    //    retrying spinner.
-    func testUnwiredStreamingSurfacesTheGapSentence() async {
+    // 7. A wiring-level refusal is a visible sentence, not a retrying
+    //    spinner — the rule 2.4b proved against the link gap, now
+    //    proved against the seam's own vocabulary (2.4c retired the
+    //    link gap itself).
+    func testWiringRefusalSurfacesASentenceNotARetryingSpinner() async {
         let log = EventLog()
-        let streaming = UnwiredTileStreaming()
+        let streaming = FakeStreaming(
+            outcomes: [.error(TileWiringError(sentence: "wiring gap under test"))],
+            log: log)
         let model = makeModel(streaming: streaming, store: importedStore(),
                               monotonic: FakeMonotonic())
 
         model.begin()
         let surfaced = await vigilWaitUntil("gap visible") {
             if case .blocked(let why) = model.chip {
-                return why == UnwiredTileStreaming.defaultReason
+                return why == "wiring gap under test"
             }
             return false
         }

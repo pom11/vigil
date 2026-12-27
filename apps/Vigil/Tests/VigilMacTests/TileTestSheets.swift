@@ -1,5 +1,6 @@
 import Foundation
 import VigilCore
+import VigilStream
 import XCTest
 @testable import VigilMac
 
@@ -163,6 +164,58 @@ enum TestSamples {
     }
 }
 
+/// The plan sheet: scripts one outcome per call, logs `plan:N`. 2.4c:
+/// the plan seam is as scripted as the streaming seam — the point of
+/// both fakes is that no test ever dials a device.
+final class FakePlans: TilePlanProviding, @unchecked Sendable {
+    enum Outcome: @unchecked Sendable {
+        case plan(TilePlan)
+        case error(any Error)
+    }
+
+    private let lock = NSLock()
+    private var outcomes: [Outcome]
+    private var callCount = 0
+    private let log: EventLog
+
+    init(outcomes: [Outcome], log: EventLog) {
+        self.outcomes = outcomes
+        self.log = log
+    }
+
+    var planCalls: Int {
+        lock.lock(); defer { lock.unlock() }
+        return callCount
+    }
+
+    func plan(for device: DeviceConfig) async throws -> TilePlan {
+        let (index, outcome) = claimNext()   // sync body: NSLock is noasync-unavailable
+        log.note("plan:\(index)")
+        switch outcome {
+        case .plan(let plan): return plan
+        case .error(let error): throw error
+        }
+    }
+
+    private func claimNext() -> (Int, Outcome) {
+        lock.lock()
+        let index = callCount
+        callCount += 1
+        let outcome = outcomes.indices.contains(index)
+            ? outcomes[index]
+            : outcomes.last ?? .plan(testPlan())
+        lock.unlock()
+        return (index, outcome)
+    }
+}
+
+/// The production consumer factory, plan-ignoring shape for sheets:
+/// a consumer factory from one fixed consumer, whatever plan arrives.
+func fixedConsumer(_ consumer: @escaping @Sendable () -> any FrameConsumer)
+    -> @Sendable (TilePlan, DecodedFrameRelay) -> any FrameConsumer {
+    { _, _ in consumer() }
+}
+
 /// Decodes everything it is handed (the decode path itself is 2.2's
 /// tested surface — the tile only needs honest outcomes).
 struct DecodeAllConsumer: FrameConsumer {
@@ -200,6 +253,20 @@ func testDevice() -> DeviceConfig {
 
 func testProfile() -> StreamProfile {
     StreamProfile(id: "102", role: .sub, codec: "h264", width: 640, height: 360, fps: 15)
+}
+
+/// A plan fixture for view-model tests: no test of this file may
+/// resolve a plan through a probe — the probe has its own tests with a
+/// scripted slot prober, and everything above it scripts `FakePlans`.
+/// Raw-NAL bodies are placeholders on purpose: a view-model plan never
+/// reaches a decoder, and a decoder test never borrows these bytes.
+func testPlan() -> TilePlan {
+    TilePlan(profile: testProfile(),
+             parameterSets: StreamParameterSets(
+                 vps: nil,
+                 sps: Data([0x67, 0x00]),   // NAL header 7 (SPS)
+                 pps: Data([0x68, 0x00])    // NAL header 8 (PPS)
+             ))
 }
 
 /// The `wait` the model gets under test: a real sleep, just short —
