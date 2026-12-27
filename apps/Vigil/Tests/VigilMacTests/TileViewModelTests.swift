@@ -12,7 +12,7 @@ final class TileViewModelTests: XCTestCase {
     private func makeModel(streaming: any TileStreaming,
                            store: any SecretStore,
                            consumer: any FrameConsumer = DecodeAllConsumer(),
-                           plans: any TilePlanProviding? = nil,
+                           plans: (any TilePlanProviding)? = nil,
                            monotonic: FakeMonotonic) -> TileViewModel {
         let credentials = CredentialImportModel(deviceId: testDevice().id, store: store)
         let model = TileViewModel(
