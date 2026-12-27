@@ -87,7 +87,14 @@ actor HubTileFeed: TileFeed {
 
     func next() async -> TileSample? {
         guard !finished else { return nil }
-        guard let sample = await iterator.next() else { return nil }
+        // Swift forbids calling an async MUTATING method on actor-stored
+        // a struct directly; the local copy IS the proven pattern, and
+        // the write-back keeps whatever the iterator decided about
+        // itself (its own release-on-nil bookkeeping) in the slot.
+        var it = iterator
+        let sample = await it.next()
+        iterator = it
+        guard let sample else { return nil }
         return TileSample(codec: sample.codec, data: sample.data,
                           timestamp: sample.timestamp, isKeyframe: sample.isKeyframe)
     }

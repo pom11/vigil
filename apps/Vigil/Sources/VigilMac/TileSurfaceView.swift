@@ -1,6 +1,7 @@
 import CoreVideo
 import Metal
 import MetalKit
+import SwiftUI
 
 /// The pixel host for one live tile: an `MTKView` bound to the default
 /// device, drawing the LATEST decoded frame through a real render pass.
@@ -104,7 +105,8 @@ final class TileSurfacePresenter: NSObject, MTKViewDelegate {
         // law (`MTKView` is UI-actor), and a Task is exactly the hop.
         frames.setArrivedHandler { [weak self] in
             Task { @MainActor [weak self] in
-                self?.view?.setNeedsDisplay(nil)
+                guard let self, let view = self.view else { return }
+                view.setNeedsDisplay(view.bounds)
             }
         }
     }
