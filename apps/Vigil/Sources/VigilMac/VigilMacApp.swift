@@ -19,10 +19,14 @@ struct VigilMacApp: App {
         configURL: VigilConfig.defaultURL,
         secrets: KeychainSecretStore()
     )
+    /// 2.4b's third dependency, wired here for the same reason as the
+    /// other two: one visible place. It builds each device's
+    /// `TileViewModel` lazily, on first selection (see `TileRuntime`).
+    @State private var tiles = TileRuntime()
 
     var body: some Scene {
         WindowGroup {
-            DeviceListView(model: model)
+            DeviceListView(model: model, tiles: tiles)
         }
     }
 }

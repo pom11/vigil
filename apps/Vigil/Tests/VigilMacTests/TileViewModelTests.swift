@@ -119,21 +119,15 @@ final class TileViewModelTests: XCTestCase {
     //    session -> stats ack -> forced kill -> re-arm (a fresh session),
     //    and the new session's frames earn `live` again.
     //
-    //    SKIPPED (diagnosed 2026-12-15, t_d409725f): the stale ORDERING
-    //    is mechanically real — the event log records
-    //    `start:0 -> sample-count -> start:1` every time the test is left
-    //    to run — but the phase CONDITIONS stall ~5 s mid-chain on every
-    //    run: a re-`start`'d session's first sample only becomes visible
-    //    once a LATER poll happens to pump the main actor. That stall is
-    //    a finding about this loop's scheduling under XCTest's
-    //    main-actor load, filed as a follow-up card; an honest skip,
-    //    never a green.
+    //    Re-enabled (t_f7079f0a) after the root-cause fix: the pump's
+    //    group children used to INHERIT this class's MainActor isolation
+    //    (a `withTaskGroup` child takes the isolation of its parent
+    //    function), so the whole sample pump queued behind XCTest's
+    //    main-actor work — t_d409725f's ~5 s stall. `Self.pump` is now a
+    //    nonisolated function: samples flow off the main actor, and the
+    //    ONE publish block that bumps `decodedCount` also flips the chip
+    //    to `.live`, so a single short poll observes the whole re-arm.
     func testStaleWatchdogAcksThenKillsThenRearms() async throws {
-        let why = "DIAGNOSED t_d409725f: ~5s main-actor visibility stall between "
-            + "start:1 and session 2's first sample; ordering events recorded, phase "
-            + "conditions unobservable in-window. Follow-up: re-time phase conditions "
-            + "off main-actor polling and re-enable."
-        try XCTSkipIf(true, why)
         let log = EventLog()
         let clock = FakeMonotonic()
         let first = FakeFeed(samples: TestSamples.make(2))
@@ -144,19 +138,29 @@ final class TileViewModelTests: XCTestCase {
                               monotonic: clock)
 
         model.begin()
-        let firstPhase = await vigilWaitUntil("first session delivering", timeout: 2.0,
-                                             interval: 0.05) {
-            model.decodedCount == 1 && streaming.startAttempts == 1
+        // PHASE DISCIPLINE (the lesson this test paid for twice): every
+        // phase condition must name a value the run STAYS at. An
+        // in-flight count (`== 1` while two samples are flowing) can
+        // pass between two 10 ms polls, and a stale value (`== 2` before
+        // the kill) reads true before it means anything. 2 = session 1
+        // drained; 3 = a sample only session 2 has.
+        let firstPhase = await vigilWaitUntil("session 1 drained", timeout: 0.5) {
+            model.decodedCount == 2 && streaming.startAttempts == 1
         }
-        XCTAssertTrue(firstPhase, "history: \(model.chipHistory)")
+        XCTAssertTrue(firstPhase, "history: \(model.chipHistory), "
+            + "decoded: \(model.decodedCount)")
 
         // 8 s of monotonic silence, now, at the model's own clock.
         clock.advance(TileViewModel.staleAfter + 1)
 
-        let rearmed = await vigilWaitUntil("re-arm", timeout: 3.0, interval: 0.05) {
-            streaming.startAttempts == 2 && model.decodedCount == 2
+        // 3 has one author: session 2's single sample. When it publishes,
+        // count and chip land in the SAME main-actor block.
+        let rearmed = await vigilWaitUntil("session 2 decoded", timeout: 0.5) {
+            model.decodedCount == 3
         }
-        XCTAssertTrue(rearmed, "no re-arm after 8 s; events: \(log.all)")
+        XCTAssertTrue(rearmed, "session 2 never delivered; events: \(log.all), "
+            + "history: \(model.chipHistory)")
+        XCTAssertEqual(streaming.startAttempts, 2)
 
         // Order, exactly as the card: ack (sample-count) BEFORE the
         // forced kill's re-arm connect.
@@ -172,8 +176,9 @@ final class TileViewModelTests: XCTestCase {
         XCTAssertTrue(model.chipHistory.contains(.stale),
                       "the stale state was never visible")
         XCTAssertEqual(model.rearms, 1)
-        let liveAgain = await vigilWaitUntil("live again") { model.chip == .live }
-        XCTAssertTrue(liveAgain, "history: \(model.chipHistory)")
+        // Atomic with the count observed above (one MainActor.run writes
+        // both) — no second poll, no chained wait.
+        XCTAssertEqual(model.chip, .live)
     }
 
     // 6. A blocked consumer is terminal: the sentence shows, the session

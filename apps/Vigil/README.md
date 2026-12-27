@@ -67,3 +67,16 @@ extra argv (measured on Xcode 27.2).
 * **Import flow (2.0b option C).** The view model takes an explicit
   `SecretStore` and never calls it in 2.3; no password is displayed or
   requested. 2.4 wires the real import path.
+
+## What 2.4b adds (and what it still is not)
+
+The detail pane gained a live tile: `LiveTileView` (chip word, Watch/Stop,
+the import dialog) over `TileSurfaceView` (an `MTKView` host presenting a
+clear pass — the 2.5 pixel path attaches at
+`TileSurfacePresenter.present(clearedSurfaceIn:)`). `TileRuntime`, built
+at the entry point, hands each device one `TileViewModel` wired to
+`UnwiredTileStreaming` + `WaitingDecodeConsumer`: until `Package.swift`
+exports `VigilStream`/`VigilDecode` to this target, those two sentences
+are the honest on-screen truth, not a spinner pretending otherwise.
+Watch stays disabled without a saved import (write-first, on screen and
+in `begin()`).

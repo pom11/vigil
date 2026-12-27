@@ -10,6 +10,11 @@ import VigilCore
 struct DeviceListView: View {
     @State private var selection: String?
     @Bindable var model: DeviceListModel
+    /// The per-device tile factory, owned by the app entry point. The
+    /// sidebar stays read-only as long as it renders this at most once
+    /// per selected device — creating a view model dials nothing
+    /// (`TileRuntime`).
+    let tiles: TileRuntime
 
     var body: some View {
         NavigationSplitView {
@@ -65,7 +70,10 @@ struct DeviceListView: View {
         if case .loaded(let devices) = model.state,
            let selected = selection,
            let device = devices.first(where: { $0.id == selected }) {
-            DeviceDetailView(device: device)
+            DeviceDetailView(
+                device: device,
+                tile: tiles.tile(for: device, secrets: model.secrets)
+            )
         } else {
             Text("Select a device")
                 .foregroundStyle(.secondary)
@@ -91,16 +99,34 @@ private struct DeviceRow: View {
     }
 }
 
-/// The right pane: the config facts for one device.
+/// The right pane: the live tile on top, the config facts below.
 ///
 /// What is deliberately absent:
-///   * any password — 2.3 never requests or displays one (import flow, 2.0b);
+///   * any password — the config form shows none, and the import dialog
+///     only ever WRITES one (2.0b: the app owns its items, displays none);
 ///   * the `tls_pin` hex — the CLI's `ls` reports pinned/unpinned, not the
 ///     value, and the app keeps that parity.
+///
+/// The tile pane renders state owned elsewhere (`TileViewModel`,
+/// `CredentialImportModel`); it adds no logic, so the 2.3 guarantee for
+/// this pane still holds line-by-line: what is on screen is exactly
+/// what a tested model says.
 private struct DeviceDetailView: View {
     let device: DeviceConfig
+    let tile: TileViewModel
 
     var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            LiveTileView(model: tile)
+                .padding()
+            Divider()
+            config
+        }
+        .navigationTitle(device.id)
+        .frame(minWidth: 420)
+    }
+
+    private var config: some View {
         Form {
             LabeledContent("ID", value: device.id)
             LabeledContent("Name", value: device.name ?? "—")
@@ -112,8 +138,6 @@ private struct DeviceDetailView: View {
             LabeledContent("TLS", value: tlsText)
         }
         .formStyle(.grouped)
-        .navigationTitle(device.id)
-        .frame(minWidth: 360)
     }
 
     private var tlsText: String {
