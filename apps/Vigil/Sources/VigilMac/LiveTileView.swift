@@ -13,12 +13,11 @@ import VigilCore
 ///     the write-first law visible on screen, and belt-and-braces:
 ///     `begin()` refuses the same way with no UI at all.
 ///   * The dialog's `SecureField` binds to `pendingSecret` and its Save
-///     calls `savePendingSecret()` — save-then-enable, the one path a
-///     typed string has toward the Keychain. Nothing here reads a
-///     password back, displays one, or passes one onward.
+///     calls `saveFromDialog()` — save-then-close, never close-then-hope:
+///     a refused write leaves the dialog open with its sentence visible.
+///     Nothing here reads a password back, displays one, or passes one on.
 struct LiveTileView: View {
     @Bindable var model: TileViewModel
-    @State private var importDialogShown = false
 
     var body: some View {
         VStack(spacing: 10) {
@@ -37,13 +36,15 @@ struct LiveTileView: View {
                         .disabled(!model.credentials.canWatch)
                 }
                 Button("Import…") {
-                    model.credentials.cancelPendingSecret()   // stale typing never survives
-                    importDialogShown = true
+                    model.credentials.openDialog()   // stale typing never survives
                 }
             }
         }
         .frame(minHeight: 260)
-        .sheet(isPresented: $importDialogShown) { importDialog }
+        .sheet(isPresented: Binding(
+            get: { model.credentials.importDialogShown },
+            set: { model.credentials.importDialogShown = $0 }
+        )) { importDialog }
     }
 
     /// The chip word, verbatim from `TileChip.label` — including the
@@ -69,9 +70,12 @@ struct LiveTileView: View {
     }
 
     /// The import dialog: type once, Save writes, and only a stored
-    /// item enables Watch. Cancel discards the typed value through the
-    /// model's own `cancelPendingSecret()` — never a local reset that
-    /// leaves the binding's last write sitting in the model.
+    /// item enables Watch. The dialog's open/closed state is the model's
+    /// (`importDialogShown`) and every button forwards to a model method
+    /// — including Save, which closes the dialog only when the write
+    /// worked (`saveFromDialog()`). A view that decided this closed the
+    /// dialog on failure too, and the 2.4c review named it a defect:
+    /// the error sentence existed but nobody could ever see it.
     private var importDialog: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Device password for \(model.device.id)")
@@ -104,12 +108,12 @@ struct LiveTileView: View {
             HStack {
                 Spacer()
                 Button("Cancel") {
-                    model.credentials.cancelPendingSecret()
-                    importDialogShown = false
+                    model.credentials.cancelDialog()
                 }
                 Button("Save") {
-                    model.credentials.savePendingSecret()
-                    importDialogShown = false
+                    // No `importDialogShown = false` HERE is the whole fix:
+                    // the model closes this only on a write that landed.
+                    model.credentials.saveFromDialog()
                 }
                 .keyboardShortcut(.defaultAction)
             }
