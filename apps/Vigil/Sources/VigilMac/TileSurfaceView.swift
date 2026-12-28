@@ -163,8 +163,16 @@ final class TileSurfacePresenter: NSObject, MTKViewDelegate {
         // No frame (or no pipeline on a no-shader build): the 2.4b
         // clear-only pass, which still presents — "black, waiting"
         // stays a drawn fact.
+        //
+        // 2.5C reviewer law: the CVMetalTexture token must OUTLIVE this
+        // function — `CVMetalTextureGetTexture` does not retain it, so
+        // dropping it at the end of `texture(for:)` can return the
+        // backing storage while the pass is still sampling (torn
+        // frames). It is pinned into the completion handler below, the
+        // documented retention point.
+        var pinnedImage: CVMetalTexture?
         if let frame = frames.latestFrame(),
-           let texture = texture(for: frame),
+           let texture = texture(for: frame, pinning: &pinnedImage),
            let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor),
            let pipeline = pipelineState {
             var vertices = Self.fitQuad(frameSize: CGSize(
@@ -180,14 +188,23 @@ final class TileSurfacePresenter: NSObject, MTKViewDelegate {
         } else if let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor) {
             encoder.endEncoding()
         }
+        // The block is owned by the command buffer until it fires after
+        // the GPU is done, and the capture keeps the token alive that
+        // long — the earliest legal release point for the sampled
+        // texture's CV token.
+        commandBuffer.addCompletedHandler { _ in
+            withExtendedLifetime(pinnedImage) {}
+        }
         commandBuffer.present(drawable)
         commandBuffer.commit()
     }
 
     /// Pin one decoded CVBuffer as a Metal texture through the cache.
     /// The CVMetalTexture is the cache's token for the frame; the
-    /// MTLTexture it yields is what the pass samples.
-    private func texture(for buffer: CVPixelBuffer) -> MTLTexture? {
+    /// MTLTexture it yields is what the pass samples. The token is
+    /// written to `pinning` so the CALLER can keep it alive through
+    /// command-buffer completion — see the draw path.
+    private func texture(for buffer: CVPixelBuffer, pinning: inout CVMetalTexture?) -> MTLTexture? {
         guard let textureCache else { return nil }
         let width = CVPixelBufferGetWidth(buffer)
         let height = CVPixelBufferGetHeight(buffer)
@@ -197,6 +214,7 @@ final class TileSurfacePresenter: NSObject, MTKViewDelegate {
             kCFAllocatorDefault, textureCache, buffer, nil,
             .bgra8Unorm, width, height, 0, &imageRef)
         guard status == kCVReturnSuccess, let imageRef else { return nil }
+        pinning = imageRef
         return CVMetalTextureGetTexture(imageRef)
     }
 
