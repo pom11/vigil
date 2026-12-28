@@ -23,6 +23,14 @@ options:
 packages:
   vigil:
     path: ../..
+  # 2.5C soak only (WallSoakTests): the opt-in local-RTSP soak needs
+  # the RTSP session type itself — production keeps its own source in
+  # VigilStream; the loopback publisher path is test-side by law.
+  # Pinned `exact: 0.5.0` — the same version Package.swift pins, so the
+  # two declarations cannot drift by a patch.
+  IPCamKit:
+    url: https://github.com/steelbrain/IPCamKit.git
+    revision: 0.5.0
 
 targets:
   VigilMac:
@@ -69,6 +77,10 @@ targets:
         product: VigilStream
       - package: vigil
         product: VigilDecode
+      # 2.5C: the opt-in soak's loopback source speaks RTSP directly
+      # (see WallSoakTests' header for the one-exception law).
+      - package: IPCamKit
+        product: IPCamKit
     settings:
       base:
         SWIFT_VERSION: "6.0"

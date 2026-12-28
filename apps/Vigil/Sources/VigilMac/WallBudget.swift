@@ -63,8 +63,8 @@ final class WallSessionBudget: @unchecked Sendable {
     /// One held key; `consumers` counts every live claim against it.
     /// Object identity is the epoch: a token from a pre-`stopAll`
     /// release names an entry the map no longer carries, and such a
-    /// release is nothing.
-    private final class Entry {
+    /// release is nothing. Internal, not private: `ClaimToken` holds one.
+    final class Entry {
         var consumers = 0
     }
 

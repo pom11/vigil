@@ -8,25 +8,88 @@ import VigilCore
 /// sidebar answers "what is configured", the same question `vigil device ls`
 /// answers, from the same reader.
 struct DeviceListView: View {
+    /// 2.5C: the wall joins the shell. Two panes, one window — the
+    /// wall is not a second window pretending to share the sessions;
+    /// both panes draw tiles from the SAME `TileRuntime`, and 2.5C
+    /// wrapped that runtime's seam in the ONE `WallSessionBudget`, so
+    /// the ceiling is app-wide no matter which pane dials.
+    enum Pane: String, CaseIterable, Identifiable {
+        case devices = "Devices"
+        case wall = "Wall"
+        var id: String { rawValue }
+    }
+
     @State private var selection: String?
+    @State private var pane: Pane = .devices
     @Bindable var model: DeviceListModel
     /// The per-device tile factory, owned by the app entry point. The
     /// sidebar stays read-only as long as it renders this at most once
     /// per selected device — creating a view model dials nothing
     /// (`TileRuntime`).
     let tiles: TileRuntime
+    /// The wall's grid state, built here because its tile factory
+    /// needs the runtime AND the app's secret store — one visible
+    /// wiring place, the 2.3 law.
+    @State private var wall: WallViewModel
+
+    init(model: DeviceListModel, tiles: TileRuntime) {
+        self._model = Bindable(wrappedValue: model)
+        self.tiles = tiles
+        self._wall = State(initialValue: WallViewModel(makeTile: { device in
+            tiles.tile(for: device, secrets: model.secrets)
+        }))
+    }
 
     var body: some View {
-        NavigationSplitView {
-            sidebar
-        } detail: {
-            detail
+        Group {
+            switch pane {
+            case .devices:
+                devicesShell
+            case .wall:
+                WallView(wall: wall, devices: loadedDevices)
+                    .navigationTitle("Wall")
+                    .frame(minWidth: 560)
+            }
+        }
+        .toolbar {
+            ToolbarItem(placement: .navigation) {
+                Picker("Pane", selection: $pane) {
+                    ForEach(Pane.allCases) { pane in
+                        Text(pane.rawValue).tag(pane)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .accessibilityIdentifier("paneSwitch")
+            }
         }
         .task {
             // One read per window appearance; a reload failure is shown,
             // never retried — a bad config is fixed in the file, not by
             // re-reading it harder.
             model.reload()
+            wall.setDevices(loadedDevices)
+        }
+        .onChange(of: model.state) { _, _ in
+            // 2.5C defect 5a's supply line: the wall may only want
+            // configured devices, so config changes stream through —
+            // a deleted device stops streaming, an added one becomes
+            // pickable.
+            wall.setDevices(loadedDevices)
+        }
+    }
+
+    /// The config's devices, or none — the wall never sees a device
+    /// the reader could not name.
+    private var loadedDevices: [DeviceConfig] {
+        if case .loaded(let devices) = model.state { return devices }
+        return []
+    }
+
+    private var devicesShell: some View {
+        NavigationSplitView {
+            sidebar
+        } detail: {
+            detail
         }
     }
 

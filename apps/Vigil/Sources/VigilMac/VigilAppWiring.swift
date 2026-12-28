@@ -40,6 +40,13 @@ final class TileRuntime {
     /// second Keychain story.
     private var hub: StreamHub?
 
+    /// 2.5C: the 1.16 ceiling lives HERE — one budget for the one hub,
+    /// wrapping every tile's seam. The wall and the detail pane share
+    /// this runtime, so they share the ceiling: no surface can dial a
+    /// fifth concurrent session the other didn't spend.
+    private let budget = WallSessionBudget()
+    var sessionBudget: WallSessionBudget { budget }
+
     /// The tile for `device`, created on first call. `secrets` is
     /// `DeviceListModel.secrets` — the app's own store, passed through
     /// unchanged so the import flow and the hub see one identity.
@@ -60,7 +67,8 @@ final class TileRuntime {
             device: device,
             credentials: credentials,
             plans: RTSPProbePlanProvider(secrets: secrets, lockout: .shared),
-            streaming: HubTileStreaming(hub: hub),
+            streaming: BudgetedTileStreaming(inner: HubTileStreaming(hub: hub),
+                                             budget: budget),
             makeConsumer: makeVigilConsumer(plan:frames:)
         )
         tiles[device.id] = tile
