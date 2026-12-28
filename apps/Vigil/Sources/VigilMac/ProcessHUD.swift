@@ -23,6 +23,13 @@ enum ProcessCPU {
     /// refuses the task/thread query. Never an estimate: a failed read
     /// is no reading.
     ///
+    /// The sum covers LIVE threads only: a thread that exits inside a
+    /// window contributes nothing after that, so a HUD window with
+    /// heavy short-lived threads reads low (measured 2.5C: a 1 s spin
+    /// sampled dead moves this sum by 0.003 s). Honest by construction
+    /// for this app's steady state — decode/stream work runs on the
+    /// persistent cooperative pool, which is always enumerated.
+    ///
     /// Why `task_threads` + `thread_info(THREAD_BASIC_INFO)` and not
     /// the one-call `proc_pid_rusage` it looks like: MEASURED
     /// (2.5C, spin probe) — a 1.2 s dedicated spin thread moved the

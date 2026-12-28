@@ -60,27 +60,33 @@ final class ProcessHUDTests: XCTestCase {
 
     // 4. The raw sampler: a spinning OS thread must move totalSeconds
     //    by roughly the time it spun (loose band — a hang reads as
-    //    nothing). A dedicated Thread, chosen by the spin probe that
-    //    caught rusage undercounting worker threads: it hits the band
-    //    every run.
+    //    nothing). DETERMINISTIC BY CONTRACT, not by luck: the
+    //    thread_info sum covers LIVE threads only — a dead thread's
+    //    time vanishes from it (measured 2.5C: a 1 s spin sampled
+    //    after it exited moved the sum by 0.003 s, which is how the
+    //    first shape of this test failed once under a loaded
+    //    machine). So the second sample is taken WHILE the spinner
+    //    runs (1.2 s into a 2 s spin, sampled ALIVE), the assertion is
+    //    checked, and only then does the test wait for the spin to
+    //    finish. No race is left standing between load and sample.
     func testRealSamplerMovesUnderLoad() async throws {
         let before = try XCTUnwrap(ProcessCPU.totalSeconds())
         let finished = SpinFinished()
         let spin = Thread {
             Thread.current.threadPriority = 1.0
-            let until = Date().addingTimeInterval(1.0)
+            let until = Date().addingTimeInterval(2.0)
             var acc = 0.0
             while Date() < until { acc += Double.random(in: 0...1) }
             _ = acc
             finished.set()
         }
         spin.start()
-        try await Task.sleep(nanoseconds: 1_400_000_000)
-        let after = try XCTUnwrap(ProcessCPU.totalSeconds())
-        let joined = await vigilWaitUntil("spin thread done", timeout: 5) { finished.get() }
-        XCTAssertTrue(joined, "the spin thread never finished in 5 s of 1 s of work")
+        try await Task.sleep(nanoseconds: 1_200_000_000)
+        let after = try XCTUnwrap(ProcessCPU.totalSeconds())   // spinner still alive
         XCTAssertGreaterThan(after - before, 0.5,
-                             "a 1 s spin moved totalSeconds by under 0.5 s")
+                             "a live 1.2 s spin moved totalSeconds by under 0.5 s")
+        let joined = await vigilWaitUntil("spin thread done", timeout: 5) { finished.get() }
+        XCTAssertTrue(joined, "the spin thread never finished in 5 s of 2 s of work")
     }
 }
 
