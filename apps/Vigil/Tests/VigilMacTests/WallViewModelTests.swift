@@ -77,6 +77,28 @@ final class WallViewModelTests: XCTestCase {
         XCTAssertEqual(watching(vm, devices.map(\.id)), [true, true, true, true])
     }
 
+    // 1b. Arrangement change: the new cell 0 reports on screen BEFORE
+    //     the old cell 0 reports off screen. The late report belongs to
+    //     the previous arrangement and must not stop the visible cell.
+    func testLateDisappearOfTheOldArrangementHidesNothing() {
+        let devices = (1...2).map(device)
+        let (vm, _) = makeWall(devices: devices)
+        vm.arrangement = .two
+        for cell in 0..<2 {
+            vm.assign(deviceId: "wall-\(cell + 1)", to: cell)
+            vm.watch(cell: cell)
+        }
+        vm.arrangement = .four
+        for cell in 0..<4 { vm.setCell(cell, onScreen: true, shownBy: .four) }
+        for cell in 0..<2 { vm.setCell(cell, onScreen: false, shownBy: .two) }
+        XCTAssertEqual(watching(vm, devices.map(\.id)), [true, true])
+        XCTAssertTrue(vm.hiddenCells.isEmpty)
+
+        // A real scroll-out in the current arrangement still ends it.
+        vm.setCell(0, onScreen: false, shownBy: .four)
+        XCTAssertEqual(watching(vm, devices.map(\.id)), [false, true])
+    }
+
     // 2. Shrinking the arrangement HIDES the dropped cells: their
     //    sessions end at once, the kept cells never notice.
     func testArrangementShrinkEndsDroppedSessions() {

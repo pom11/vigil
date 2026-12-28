@@ -67,7 +67,8 @@ struct WallView: View {
                             count: wall.arrangement.columns)
         return LazyVGrid(columns: columns, spacing: 12) {
             ForEach(wall.arrangement.cells, id: \.self) { cell in
-                WallCellView(wall: wall, devices: devices, cell: cell)
+                WallCellView(wall: wall, devices: devices, cell: cell,
+                             shownBy: wall.arrangement)
                     // Defect 4's first wall: identity per
                     // (arrangement, cell). No cell view survives an
                     // arrangement change, so no updateNSView of the
@@ -83,6 +84,8 @@ private struct WallCellView: View {
     let wall: WallViewModel
     let devices: [DeviceConfig]
     let cell: Int
+    /// The arrangement this cell view was built for, fixed at creation.
+    let shownBy: WallArrangement
 
     var body: some View {
         VStack(spacing: 6) {
@@ -131,12 +134,12 @@ private struct WallCellView: View {
                 }
             }
         }
-        .onAppear { wall.setCell(cell, onScreen: true) }
+        .onAppear { wall.setCell(cell, onScreen: true, shownBy: shownBy) }
         .onDisappear {
             // The visible-only law: a cell scrolled or swapped away
             // OFF this arrangement ends its session; the standing
             // Watch resumes when it returns.
-            wall.setCell(cell, onScreen: false)
+            wall.setCell(cell, onScreen: false, shownBy: shownBy)
         }
     }
 

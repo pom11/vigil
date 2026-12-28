@@ -101,7 +101,14 @@ final class WallViewModel {
     /// The onAppear/onDisappear signal: a cell scrolling or hiding
     /// OFF screen ends its session; coming back resumes the cell's
     /// standing Watch request.
-    func setCell(_ cell: Int, onScreen: Bool) {
+    ///
+    /// `shownBy` is the arrangement the reporting cell view was built
+    /// for. When the arrangement changes, SwiftUI shows the new cell 0
+    /// first and removes the old cell 0 afterwards; that late "off
+    /// screen" speaks about a view of the previous arrangement and must
+    /// not hide the new one.
+    func setCell(_ cell: Int, onScreen: Bool, shownBy source: WallArrangement? = nil) {
+        if let source, source != arrangement { return }
         if onScreen {
             hiddenCells.remove(cell)
         } else {
