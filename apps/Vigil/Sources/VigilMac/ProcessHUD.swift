@@ -19,25 +19,45 @@ import SwiftUI
 /// user can drag — this is monotonic by nature (CPU time only ever
 /// grows).
 enum ProcessCPU {
-    /// Seconds across the whole process, or nil only when the kernel
-    /// refuses the rusage query. Never an estimate: a failed read is
-    /// no reading.
+    /// Seconds across all live threads, or nil only when the kernel
+    /// refuses the task/thread query. Never an estimate: a failed read
+    /// is no reading.
     ///
-    /// `proc_pid_rusage(RUSAGE_INFO_V2)` — the public per-process
-    /// total, kernel-aggregated over all threads. (Measured,
-    /// 2.5C: `thread_info(THREAD_BASIC_INFO)` works too but
-    /// `THREAD_BASIC_INFO_COUNT` is a C macro Swift does not import —
-    /// the size-of-struct form of the count, and this one call, is the
-    /// smaller and stabler surface.)
+    /// Why `task_threads` + `thread_info(THREAD_BASIC_INFO)` and not
+    /// the one-call `proc_pid_rusage` it looks like: MEASURED
+    /// (2.5C, spin probe) — a 1.2 s dedicated spin thread moved the
+    /// `RUSAGE_INFO_V2` user+system total by 0.029 s while the
+    /// per-thread sum moved 1.193 s. rusage does not answer this
+    /// question on this OS; the sum does. (`THREAD_BASIC_INFO_COUNT`
+    /// is a C macro Swift does not import — the size-of-struct count
+    /// is the sanctioned spelling.)
     nonisolated static func totalSeconds() -> TimeInterval? {
-        var usage = rusage_info_v2()
-        let code = withUnsafeMutablePointer(to: &usage) { raw in
-            raw.withMemoryRebound(to: (UnsafeMutableRawPointer?).self, capacity: 1) { pp in
-                proc_pid_rusage(getpid(), RUSAGE_INFO_V2, pp)
-            }
+        var threads: thread_act_array_t?
+        var count: mach_msg_type_number_t = 0
+        guard task_threads(mach_task_self_, &threads, &count) == KERN_SUCCESS,
+              let threads else { return nil }
+        defer {
+            vm_deallocate(mach_task_self_,
+                          vm_address_t(bitPattern: threads),
+                          vm_size_t(Int(count) * MemoryLayout<thread_t>.stride))
         }
-        guard code == 0 else { return nil }
-        return (Double(usage.ri_user_time) + Double(usage.ri_system_time)) / 1_000_000_000
+        var total: TimeInterval = 0
+        for index in 0..<Int(count) {
+            var info = thread_basic_info()
+            var infoCount = mach_msg_type_number_t(
+                MemoryLayout<thread_basic_info_data_t>.stride
+                / MemoryLayout<integer_t>.stride)
+            let status = withUnsafeMutablePointer(to: &info) { raw in
+                raw.withMemoryRebound(to: integer_t.self, capacity: Int(infoCount)) { ints in
+                    thread_info(threads[index], thread_flavor_t(THREAD_BASIC_INFO),
+                                ints, &infoCount)
+                }
+            }
+            guard status == KERN_SUCCESS else { continue }  // a thread that vanished says nothing
+            total += Double(info.user_time.seconds) + Double(info.user_time.microseconds) / 1e6
+                + Double(info.system_time.seconds) + Double(info.system_time.microseconds) / 1e6
+        }
+        return total
     }
 }
 

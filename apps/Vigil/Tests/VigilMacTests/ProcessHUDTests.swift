@@ -58,21 +58,30 @@ final class ProcessHUDTests: XCTestCase {
         hud.stop()
     }
 
-    // 4. The raw sampler: a spinning thread must move totalSeconds,
-    //    and move it by roughly the time it spun (1 s of a core is a
-    //    loose band on shared hardware — a hang reads as nothing).
+    // 4. The raw sampler: a spinning OS thread must move totalSeconds
+    //    by roughly the time it spun (loose band — a hang reads as
+    //    nothing). Dedicated Thread, Task.detached chosen against:
+    //    the probe showed a Thread hits the band every run, and this
+    //    is exactly the measurement that caught rusage lying.
     func testRealSamplerMovesUnderLoad() async throws {
         let before = try XCTUnwrap(ProcessCPU.totalSeconds())
-        let spin = Task.detached(priority: .userInitiated) { () -> Int in
-            var acc = 0.0
-            let until = Date().addingTimeInterval(1.0)
-            while Date() < until { acc += Double.random(in: 0...1) }
-            return Int(acc.rounded())   // keep the loop live
-        }
+        let spin = SpinThread()
+        spin.start()
         try await Task.sleep(nanoseconds: 1_400_000_000)
         let after = try XCTUnwrap(ProcessCPU.totalSeconds())
-        _ = await spin.value
+        spin.join()
         XCTAssertGreaterThan(after - before, 0.5,
                              "a 1 s spin moved totalSeconds by under 0.5 s")
+    }
+}
+
+/// One second of pure user time on a dedicated thread.
+private final class SpinThread: Thread, @unchecked Sendable {
+    override func main() {
+        threadPriority = 1.0
+        let until = Date().addingTimeInterval(1.0)
+        var acc = 0.0
+        while Date() < until { acc += Double.random(in: 0...1) }
+        _ = acc
     }
 }
