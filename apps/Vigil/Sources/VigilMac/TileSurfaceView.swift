@@ -56,13 +56,13 @@ final class TileSurfacePresenter: NSObject, MTKViewDelegate {
     let device: MTLDevice?
 
     private let commandQueue: MTLCommandQueue?
+
     /// The relay this presenter draws from. A `var` on purpose: the 2.5
     /// surface pool reuses one presenter (and its pipeline/texture
     /// setup) across device changes — `bind(frames:)` is the re-point,
     /// and the one-time work in `init` is exactly why the card forbids
     /// recreating surfaces per re-assignment.
     private var frames: DecodedFrameRelay
-    private weak var view: MTKView?
 
     private let pipelineState: MTLRenderPipelineState?
     private let textureCache: CVMetalTextureCache?
