@@ -56,11 +56,22 @@ final class TileSurfacePresenter: NSObject, MTKViewDelegate {
     let device: MTLDevice?
 
     private let commandQueue: MTLCommandQueue?
-    private let frames: DecodedFrameRelay
-    private weak var view: MTKView?
+
+    /// The relay this presenter draws from. A `var` on purpose: the 2.5
+    /// surface pool reuses one presenter (and its pipeline/texture
+    /// setup) across device changes — `bind(frames:)` is the re-point,
+    /// and the one-time work in `init` is exactly why the card forbids
+    /// recreating surfaces per re-assignment.
+    private var frames: DecodedFrameRelay
 
     private let pipelineState: MTLRenderPipelineState?
     private let textureCache: CVMetalTextureCache?
+
+    /// The current draw target — readable (`private(set)`) because the
+    /// 2.5C pool-attachment law ("a view is only ever attached to the
+    /// presenter it was built with") has no other honest observation
+    /// point from a headless test.
+    private(set) weak var view: MTKView?
 
     init(frames: DecodedFrameRelay) {
         let device = MTLCreateSystemDefaultDevice()
@@ -100,10 +111,30 @@ final class TileSurfacePresenter: NSObject, MTKViewDelegate {
 
         super.init()
 
-        // Pump -> main, the relay's whole job: the handler runs on the
-        // pump task, so it must only hop — the view touch is main-actor
-        // law (`MTKView` is UI-actor), and a Task is exactly the hop.
-        frames.setArrivedHandler { [weak self] in
+        installArrivedHandler()
+    }
+
+    /// 2.5's reuse hook: point this presenter at a different tile's
+    /// mailbox, keeping everything expensive (device, queue, pipeline,
+    /// texture cache, the `MTKView` itself) exactly where it is.
+    ///
+    /// 2.5C: the PREVIOUS relay loses ONLY this presenter's key — two
+    /// cells may share one relay (one tile shown twice), and clearing
+    /// the relay wholesale froze the cell that stayed (aacc1f5).
+    func bind(frames newFrames: DecodedFrameRelay) {
+        guard newFrames !== frames else { return }
+        frames.removeArrivedHandler(owner: self)
+        frames = newFrames
+        installArrivedHandler()
+    }
+
+    /// The one handler install, shared by `init` and `bind`.
+    ///
+    /// Pump -> main, the relay's whole job: the handler runs on the
+    /// pump task, so it must only hop — the view touch is main-actor
+    /// law (`MTKView` is UI-actor), and a Task is exactly the hop.
+    private func installArrivedHandler() {
+        frames.installArrivedHandler(owner: self) { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self, let view = self.view else { return }
                 view.setNeedsDisplay(view.bounds)
@@ -112,7 +143,8 @@ final class TileSurfacePresenter: NSObject, MTKViewDelegate {
     }
 
     /// Keep the weak draw target. Idempotent, called from both NSView
-    /// lifecycle hooks.
+    /// lifecycle hooks — and only EVER through `WallSurfacePool.attach`
+    /// on the wall, which enforces the pairing law.
     func attach(_ view: MTKView) {
         self.view = view
     }
@@ -131,8 +163,16 @@ final class TileSurfacePresenter: NSObject, MTKViewDelegate {
         // No frame (or no pipeline on a no-shader build): the 2.4b
         // clear-only pass, which still presents — "black, waiting"
         // stays a drawn fact.
+        //
+        // 2.5C reviewer law: the CVMetalTexture token must OUTLIVE this
+        // function — `CVMetalTextureGetTexture` does not retain it, so
+        // dropping it at the end of `texture(for:)` can return the
+        // backing storage while the pass is still sampling (torn
+        // frames). It is pinned into the completion handler below, the
+        // documented retention point.
+        var pinnedImage: CVMetalTexture?
         if let frame = frames.latestFrame(),
-           let texture = texture(for: frame),
+           let texture = texture(for: frame, pinning: &pinnedImage),
            let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor),
            let pipeline = pipelineState {
             var vertices = Self.fitQuad(frameSize: CGSize(
@@ -148,14 +188,23 @@ final class TileSurfacePresenter: NSObject, MTKViewDelegate {
         } else if let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor) {
             encoder.endEncoding()
         }
+        // The block is owned by the command buffer until it fires after
+        // the GPU is done, and the capture keeps the token alive that
+        // long — the earliest legal release point for the sampled
+        // texture's CV token.
+        commandBuffer.addCompletedHandler { _ in
+            withExtendedLifetime(pinnedImage) {}
+        }
         commandBuffer.present(drawable)
         commandBuffer.commit()
     }
 
     /// Pin one decoded CVBuffer as a Metal texture through the cache.
     /// The CVMetalTexture is the cache's token for the frame; the
-    /// MTLTexture it yields is what the pass samples.
-    private func texture(for buffer: CVPixelBuffer) -> MTLTexture? {
+    /// MTLTexture it yields is what the pass samples. The token is
+    /// written to `pinning` so the CALLER can keep it alive through
+    /// command-buffer completion — see the draw path.
+    private func texture(for buffer: CVPixelBuffer, pinning: inout CVMetalTexture?) -> MTLTexture? {
         guard let textureCache else { return nil }
         let width = CVPixelBufferGetWidth(buffer)
         let height = CVPixelBufferGetHeight(buffer)
@@ -165,6 +214,7 @@ final class TileSurfacePresenter: NSObject, MTKViewDelegate {
             kCFAllocatorDefault, textureCache, buffer, nil,
             .bgra8Unorm, width, height, 0, &imageRef)
         guard status == kCVReturnSuccess, let imageRef else { return nil }
+        pinning = imageRef
         return CVMetalTextureGetTexture(imageRef)
     }
 

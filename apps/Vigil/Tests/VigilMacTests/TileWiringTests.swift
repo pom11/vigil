@@ -187,7 +187,7 @@ final class DecodedFrameRelayTests: XCTestCase {
         let relay = DecodedFrameRelay()
         let fired = ManagedAtomic()
 
-        relay.setArrivedHandler { fired.bump() }
+        relay.installArrivedHandler(owner: NSObject()) { fired.bump() }
         let first = try TileDecodeHarness.patternFrame(width: 8, height: 8, seed: 1)
         let second = try TileDecodeHarness.patternFrame(width: 8, height: 8, seed: 2)
 

@@ -252,18 +252,23 @@ final class TileViewModel {
         }
     }
 
-    /// Stop watching NOW and release the session (2.4's stop-on-close):
-    /// the loop exits at its next generation check, the active feed is
-    /// finished, the hub drops the session at zero consumers.
+    /// Stop watching NOW and release THIS tile's session.
+    ///
+    /// 2.5 corrected the scope: 2.4b's `stopAll()` after the feed
+    /// release was belt-and-braces for a single-tile detail pane, but
+    /// on a wall one cell's Stop button must not kill every other
+    /// cell — `feed.finish()` is already a complete release (the hub
+    /// drops the session at zero consumers, `StreamSubscription.finish`
+    /// → `hub.release`). `stopAll` stays on the seam for app teardown
+    /// (the wall's window-close path is its only remaining caller).
     func end() {
         generation += 1
         loopTask?.cancel()
         loopTask = nil
         let feed = activeFeed
         activeFeed = nil
-        Task { [streaming] in
+        Task { [feed] in
             await feed?.finish()
-            await streaming.stopAll()
         }
         refreshCredentials()   // back to the honest resting chip
     }
@@ -314,6 +319,14 @@ final class TileViewModel {
                     case .transient:
                         await transientFailure()
                         continue
+                    case .tooManySessions:
+                        // Not this seam's word (the budget guards the
+                        // CONNECT, not the plan) — same reading if a
+                        // provider ever borrows it: fixed condition,
+                        // sentence, terminal.
+                        setChip(.blocked("the wall is at its session limit — "
+                                         + "stop a session before adding this one"))
+                        return
                     }
                 } catch {
                     await transientFailure()
@@ -356,6 +369,14 @@ final class TileViewModel {
                 case .transient:
                     await transientFailure()
                     continue
+                case .tooManySessions(let deviceId, let maxLive):
+                    // The budget is fixed until an operator frees a
+                    // session — readable sentence, terminal, no retry
+                    // storm (see `TileStartError.tooManySessions`).
+                    setChip(.blocked("the wall is already watching \(maxLive) "
+                                     + "streams — stop one before watching "
+                                     + "'\(deviceId)'"))
+                    return
                 }
             } catch let error as TileWiringError {
                 // Designed wiring state (this build cannot stream): the
@@ -460,6 +481,7 @@ final class TileViewModel {
         publishBlocked: @escaping @Sendable (String) async -> Void
     ) async -> FeedOutcome {
         let lastSample = LastSampleAt(monotonic())
+        let killedByWatchdog = KilledByWatchdog()
 
         return await withTaskGroup(of: FeedOutcome.self) { group in
             // The feed task: one consumer, built here, consumed in order,
@@ -469,7 +491,13 @@ final class TileViewModel {
                 while !Task.isCancelled {
                     guard let sample = await feed.next() else {
                         consumer?.close()
-                        return .ended
+                        // A nil answer has TWO causes and they are
+                        // different facts: the feed ended on its own
+                        // (.ended), or the watchdog's kill ended it
+                        // (.stale — see KilledByWatchdog). Only the
+                        // flag distinguishes them; child completion
+                        // order may not be trusted.
+                        return killedByWatchdog.get() ? .stale : .ended
                     }
                     if consumer == nil { consumer = makeConsumer(plan, frames) }
                     let outcome = consumer!.consume(sample)
@@ -499,6 +527,10 @@ final class TileViewModel {
                     await wait(watchdogWindow)
                     if lastSample.age(now: monotonic()) >= staleAfter {
                         _ = await streaming.sampleCount(key: key)   // ack
+                        // Name the kill BEFORE delivering it: a feed
+                        // released by THIS finish() must answer `.stale`
+                        // even if it completes before this child does.
+                        killedByWatchdog.set()
                         await feed.finish()                        // kill
                         return .stale
                     }
@@ -533,4 +565,25 @@ final class TileViewModel {
     private func stillCurrent(_ gen: Int) -> Bool {
         generation == gen && !(loopTask?.isCancelled ?? true)
     }
+}
+
+/// 2.5C: did the watchdog's kill release the feed? The second shared
+/// fact between the two pump children (alongside `LastSampleAt`), for
+/// the same reason: a lock-guarded bool, never held across an await.
+///
+/// The watchdog's kill is `feed.finish()` — the very call that releases
+/// the parked feed task, so the freed feed child can complete with
+/// `.ended` BEFORE the watchdog child returns `.stale`, and
+/// `group.next()` reports whichever won (MEASURED 2.5C: a loaded
+/// machine won it that way, and the run re-armed while the word
+/// "stale" never reached the chip — the session was killed and
+/// reported as merely ended). With the flag set BEFORE the kill, a nil
+/// answer means "the watchdog fired" in either child, and the outcome
+/// is `.stale` deterministically — no child ordering is trusted.
+final class KilledByWatchdog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var fired = false
+
+    func set() { lock.lock(); fired = true; lock.unlock() }
+    func get() -> Bool { lock.lock(); defer { lock.unlock() }; return fired }
 }

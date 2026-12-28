@@ -12,27 +12,52 @@ import Foundation
 ///
 /// Locking: the repo's own pattern (`VigilCore.MemorySecretStore`) —
 /// NSLock behind SYNC methods only, never held across an await, and the
-/// arrived-handler is fired OUTSIDE the lock (a handler may hop to the
+/// arrived-handlers are fired OUTSIDE the lock (a handler may hop to the
 /// main actor; resuming anything under this lock would invert it).
+///
+/// 2.5C handlers are KEYED BY OWNER, not one slot: a wall may show the
+/// same tile in two cells (one tile, one relay, two presenters), and a
+/// presenter that LEAVES a relay must clear only its own key. The
+/// aacc1f5 single slot made the leaving presenter's clear erase whoever
+/// had just arrived — the reviewer's swap / 2⇄4 freeze.
 final class DecodedFrameRelay: @unchecked Sendable {
     private let lock = NSLock()
     private var latest: CVPixelBuffer?
-    private var arrived: (@Sendable () -> Void)?
+    private var handlers: [ObjectIdentifier: @Sendable () -> Void] = [:]
 
-    /// Install (or clear) the redraw nudge. The presenter sets this to a
-    /// closure that hops to main and marks its view dirty; the closure
-    /// must not block — it runs on the pump task.
-    func setArrivedHandler(_ handler: (@Sendable () -> Void)?) {
-        lock.lock(); arrived = handler; lock.unlock()
+    /// Install (or replace) `owner`'s redraw nudge. The presenter sets
+    /// this to a closure that hops to main and marks its view dirty; the
+    /// closure must not block — it runs on the pump task. Re-installing
+    /// the same owner REPLACES its handler, never stacks.
+    ///
+    /// Lifecycle law: an owner that is done with this relay removes its
+    /// own key (`removeArrivedHandler`). The dictionary keeps a dead
+    /// owner's entry until then — one bounded entry per presenter, the
+    /// app's surface count, and every handler holds only `weak self`.
+    func installArrivedHandler(owner: AnyObject, _ handler: @escaping @Sendable () -> Void) {
+        lock.lock(); handlers[ObjectIdentifier(owner)] = handler; lock.unlock()
     }
 
-    /// The pump's write point: replace the slot, then nudge the drawer.
+    /// Clear ONLY this owner's nudge. Idempotent.
+    func removeArrivedHandler(owner: AnyObject) {
+        lock.lock(); handlers.removeValue(forKey: ObjectIdentifier(owner)); lock.unlock()
+    }
+
+    /// Installed-handler count — the observation point for the
+    /// ownership law (a presenter's wake is otherwise invisible without
+    /// a drawable surface).
+    var handlerCount: Int {
+        lock.lock(); defer { lock.unlock() }
+        return handlers.count
+    }
+
+    /// The pump's write point: replace the slot, then nudge every drawer.
     func deliver(_ buffer: CVPixelBuffer) {
         lock.lock()
         latest = buffer
-        let nudge = arrived
+        let nudges = Array(handlers.values)
         lock.unlock()
-        nudge?()
+        for nudge in nudges { nudge() }
     }
 
     /// The draw path's read point (main, per frame): the current picture.
