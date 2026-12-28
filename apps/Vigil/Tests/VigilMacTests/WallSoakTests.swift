@@ -126,7 +126,7 @@ final class WallSoakTests: XCTestCase {
 
         var pumps: [Task<Int, Never>] = []
         var feeds: [any TileFeed] = []
-        for consumer in shared {
+        for consumer in consumers {
             let device = DeviceConfig(id: consumer.deviceId, vendor: .axis,
                                       host: "127.0.0.1", rtspPort: 8554,
                                       username: "soak")
