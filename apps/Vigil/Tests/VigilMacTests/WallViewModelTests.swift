@@ -208,4 +208,49 @@ final class WallViewModelTests: XCTestCase {
         XCTAssertEqual(runtime.startAttempts("wall-1"), 1)
         XCTAssertEqual(runtime.startAttempts("wall-2"), 1)
     }
+
+    // 7. 2.5C defect 5a: a device that VANISHES from setDevices stops
+    //    streaming. The aacc1f5 wantedDeviceIds never looked at
+    //    devicesByID — against its own comment — so a deleted device
+    //    kept its session on the wall.
+    func testVanishedDeviceStopsStreaming() {
+        let devices = [device(1), device(2)]
+        let (vm, _) = makeWall(devices: devices)
+        vm.arrangement = .two
+        vm.assign(deviceId: "wall-1", to: 0)
+        vm.assign(deviceId: "wall-2", to: 1)
+        vm.watch(cell: 0)
+        vm.watch(cell: 1)
+        XCTAssertEqual(watching(vm, ["wall-1", "wall-2"]), [true, true])
+
+        vm.setDevices([device(1)])   // wall-2 removed from the config
+        XCTAssertEqual(watching(vm, ["wall-1", "wall-2"]), [true, false],
+                       "a device deleted from the config kept streaming")
+
+        // The assignment survives (it is the operator's grid); a device
+        // coming BACK with the same id resumes the standing Watch.
+        vm.setDevices(devices)
+        XCTAssertEqual(watching(vm, ["wall-1", "wall-2"]), [true, true])
+    }
+
+    // 8. 2.5C defect 5b: a cell that is BEING WATCHED and only THEN
+    //    gets a device (no tile resolved yet) must start. aacc1f5's
+    //    assign resolved nothing — reconcile sees only resolved tiles,
+    //    so the watch waited on a render pass that never comes.
+    //    Observed through the DIAL, not through `tile(forDeviceId:)`:
+    //    that getter itself resolves (and reconciles), so reading it
+    //    would heal the aacc1f5 defect it is supposed to catch.
+    func testWatchedCellGettingADeviceStarts() async {
+        let devices = [device(1)]
+        let (vm, runtime) = makeWall(devices: devices)
+        vm.arrangement = .one
+
+        vm.watch(cell: 0)                       // empty cell: nothing to show yet
+        vm.assign(deviceId: "wall-1", to: 0)    // the device arrives AFTER the watch
+
+        let dialed = await vigilWaitUntil("wall-1 dial issued") {
+            runtime.startAttempts("wall-1") >= 1
+        }
+        XCTAssertTrue(dialed, "a watched cell handed a device never started")
+    }
 }

@@ -73,6 +73,13 @@ final class WallViewModel {
     func assign(deviceId: String?, to cell: Int) {
         guard slots.indices.contains(cell) else { return }
         slots[cell] = deviceId
+        // 2.5C defect 5b: a cell that is BEING WATCHED and gets a
+        // device must resolve that device's tile NOW — reconcile only
+        // sees resolved tiles, so an assignment that resolved nothing
+        // waited on a render pass to ever dial (and headless has none).
+        if deviceId != nil, wantsWatch.contains(cell) {
+            _ = tile(forCell: cell)
+        }
         reconcile()
     }
 
@@ -120,12 +127,16 @@ final class WallViewModel {
 
     // MARK: - The policy
 
-    /// Device ids shown by at least one VISIBLE, WATCHED cell.
+    /// Device ids shown by at least one VISIBLE, WATCHED cell — and
+    /// only while the device is still CONFIGURED. 2.5C defect 5a: the
+    /// filter against `devicesByID` is what `setDevices`' comment
+    /// promised ("reconcile stops wanting it") and aacc1f5 never did —
+    /// a device deleted from the config kept streaming on a wall cell.
     private var wantedDeviceIds: Set<String> {
         var wanted: Set<String> = []
         for cell in arrangement.cells {
             guard !hiddenCells.contains(cell), wantsWatch.contains(cell),
-                  let id = slots[cell] else { continue }
+                  let id = slots[cell], devicesByID[id] != nil else { continue }
             wanted.insert(id)
         }
         return wanted

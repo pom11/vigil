@@ -170,4 +170,120 @@ final class WallBudgetTests: XCTestCase {
         XCTAssertEqual(largest, WallSessionBudget().maxConcurrentSessions,
                        "an arrangement would outgrow the default session budget")
     }
+
+    // 8. 2.5C defect 2: the FIRST consumer finishing must NOT free the
+    //    slot while a second consumer still holds the session — the
+    //    comment in aacc1f5's release() named this law exactly.
+    //    RED on aacc1f5: finish of the first holder dropped the key.
+    func testFirstConsumerFinishingKeepsTheSlotForTheSecond() async throws {
+        let log = EventLog()
+        let inner = FakeStreaming(outcomes: (0..<2).map { _ in
+            .feed(FakeFeed(samples: []))
+        }, log: log)
+        let budget = WallSessionBudget(maxConcurrentSessions: 1)
+        let streaming = BudgetedTileStreaming(inner: inner, budget: budget)
+
+        let feedA = try await streaming.start(device: device(1), profile: testProfile())
+        _ = try await streaming.start(device: device(1), profile: testProfile())
+
+        await feedA.finish()
+        XCTAssertEqual(held(budget), ["wall-1/102"],
+                       "the first consumer's finish freed a slot the second still stands on")
+
+        // A different key still refuses — the shared session is genuinely held.
+        do {
+            _ = try await streaming.start(device: device(2), profile: testProfile())
+            XCTFail("a second key passed a 1-wide budget held by a shared session")
+        } catch let error as TileStartError {
+            XCTAssertEqual(error, .tooManySessions(deviceId: "wall-2", maxLive: 1))
+        }
+    }
+
+    // 9. And symmetrically: the LAST consumer finishing DOES free it.
+    func testLastConsumerFinishingFreesTheSlot() async throws {
+        let log = EventLog()
+        let inner = FakeStreaming(outcomes: (0..<3).map { _ in
+            .feed(FakeFeed(samples: []))
+        }, log: log)
+        let budget = WallSessionBudget(maxConcurrentSessions: 1)
+        let streaming = BudgetedTileStreaming(inner: inner, budget: budget)
+
+        let feedA = try await streaming.start(device: device(1), profile: testProfile())
+        let feedB = try await streaming.start(device: device(1), profile: testProfile())
+        await feedA.finish()
+        await feedB.finish()
+        XCTAssertEqual(held(budget), [])
+
+        _ = try await streaming.start(device: device(2), profile: testProfile())
+        XCTAssertEqual(held(budget), ["wall-2/102"])
+    }
+
+    // 10. 2.5C defect 3: after stopAll() and a NEW claim of the same
+    //     key, a late finish() of the OLD feed must not free the NEW
+    //     session's slot. The release is tied to the claim (token),
+    //     not to the key. RED on aacc1f5: release(key) spent the new
+    //     claim's slot, handing out capacity that is in use.
+    func testLateFinishOfAnOldFeedFreesNothingAfterReclaim() async throws {
+        let log = EventLog()
+        let inner = FakeStreaming(outcomes: (0..<3).map { _ in
+            .feed(FakeFeed(samples: []))
+        }, log: log)
+        let budget = WallSessionBudget(maxConcurrentSessions: 1)
+        let streaming = BudgetedTileStreaming(inner: inner, budget: budget)
+
+        let oldFeed = try await streaming.start(device: device(1), profile: testProfile())
+        await streaming.stopAll()
+        XCTAssertEqual(held(budget), [])
+
+        let newFeed = try await streaming.start(device: device(1), profile: testProfile())
+        await oldFeed.finish()                       // the late word
+        XCTAssertEqual(held(budget), ["wall-1/102"],
+                       "a late finish of the old feed freed the new session's slot")
+
+        // The new session is intact: a second key still refuses.
+        do {
+            _ = try await streaming.start(device: device(2), profile: testProfile())
+            XCTFail("a second key passed a 1-wide budget the new session holds")
+        } catch let error as TileStartError {
+            XCTAssertEqual(error, .tooManySessions(deviceId: "wall-2", maxLive: 1))
+        }
+        await newFeed.finish()
+        XCTAssertEqual(held(budget), [])
+    }
+
+    // 11. The atomic claim answers "first?" inside the same lock pass
+    //     (the 2.5C card): first claim of a key says true, every
+    //     shared claim says false, a refused claim says nothing at all.
+    func testClaimAnswersWhetherItIsTheFirst() {
+        let budget = WallSessionBudget(maxConcurrentSessions: 1)
+        let key = TileStreamKey(deviceId: "wall-1", streamId: "102")
+
+        let first = budget.claim(key)
+        XCTAssertNotNil(first)
+        XCTAssertEqual(first?.isFirst, true)
+
+        let shared = budget.claim(key)
+        XCTAssertNotNil(shared)
+        XCTAssertEqual(shared?.isFirst, false,
+                       "a shared claim claimed to be the first")
+
+        XCTAssertNil(budget.claim(TileStreamKey(deviceId: "wall-2", streamId: "102")),
+                     "a new key passed a full budget")
+    }
+
+    // 12. Double release of ONE token moves nothing (the aacc1f5
+    //     double-finish idempotence, now per claim).
+    func testReleaseIsIdempotentPerToken() {
+        let budget = WallSessionBudget(maxConcurrentSessions: 1)
+        let key = TileStreamKey(deviceId: "wall-1", streamId: "102")
+        guard let claim = budget.claim(key) else { return XCTFail("first claim refused") }
+
+        budget.release(claim.token)
+        budget.release(claim.token)
+        XCTAssertEqual(budget.heldKeys, [])
+
+        // One slot, freed exactly once: claimable again, once.
+        XCTAssertNotNil(budget.claim(key))
+        XCTAssertNil(budget.claim(TileStreamKey(deviceId: "wall-2", streamId: "102")))
+    }
 }

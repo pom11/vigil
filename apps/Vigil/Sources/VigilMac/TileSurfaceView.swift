@@ -67,6 +67,12 @@ final class TileSurfacePresenter: NSObject, MTKViewDelegate {
     private let pipelineState: MTLRenderPipelineState?
     private let textureCache: CVMetalTextureCache?
 
+    /// The current draw target — readable (`private(set)`) because the
+    /// 2.5C pool-attachment law ("a view is only ever attached to the
+    /// presenter it was built with") has no other honest observation
+    /// point from a headless test.
+    private(set) weak var view: MTKView?
+
     init(frames: DecodedFrameRelay) {
         let device = MTLCreateSystemDefaultDevice()
         self.device = device
@@ -112,13 +118,12 @@ final class TileSurfacePresenter: NSObject, MTKViewDelegate {
     /// mailbox, keeping everything expensive (device, queue, pipeline,
     /// texture cache, the `MTKView` itself) exactly where it is.
     ///
-    /// The PREVIOUS relay's arrived-handler is cleared first — a
-    /// re-pointed presenter must not be woken by a detached tile, and
-    /// a `TileRuntime` keeps old tiles alive, so a lingering handler
-    /// would be a redraw source with no visible owner.
+    /// 2.5C: the PREVIOUS relay loses ONLY this presenter's key — two
+    /// cells may share one relay (one tile shown twice), and clearing
+    /// the relay wholesale froze the cell that stayed (aacc1f5).
     func bind(frames newFrames: DecodedFrameRelay) {
         guard newFrames !== frames else { return }
-        frames.setArrivedHandler(nil)
+        frames.removeArrivedHandler(owner: self)
         frames = newFrames
         installArrivedHandler()
     }
@@ -129,7 +134,7 @@ final class TileSurfacePresenter: NSObject, MTKViewDelegate {
     /// pump task, so it must only hop — the view touch is main-actor
     /// law (`MTKView` is UI-actor), and a Task is exactly the hop.
     private func installArrivedHandler() {
-        frames.setArrivedHandler { [weak self] in
+        frames.installArrivedHandler(owner: self) { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self, let view = self.view else { return }
                 view.setNeedsDisplay(view.bounds)
@@ -138,7 +143,8 @@ final class TileSurfacePresenter: NSObject, MTKViewDelegate {
     }
 
     /// Keep the weak draw target. Idempotent, called from both NSView
-    /// lifecycle hooks.
+    /// lifecycle hooks — and only EVER through `WallSurfacePool.attach`
+    /// on the wall, which enforces the pairing law.
     func attach(_ view: MTKView) {
         self.view = view
     }

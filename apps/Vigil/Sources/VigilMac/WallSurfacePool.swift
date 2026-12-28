@@ -58,6 +58,29 @@ final class WallSurfacePool {
         sets[arrangement] = made
         return made[cell]
     }
+
+    /// 2.5C defect 4: THE updateNSView path. When the arrangement
+    /// changes, SwiftUI may keep the cell and hand `updateNSView` the
+    /// view of the OLD pooled surface — whose delegate is the OLD
+    /// presenter. Attaching that foreign view to the new presenter
+    /// would leave a presenter drawing a view nothing shows.
+    ///
+    /// The pairing law, mechanical: a presenter is only ever attached
+    /// to the view it was BUILT with. A foreign view is refused (false)
+    /// and the own pairing is re-asserted; the view's own delegate
+    /// still owns it, and the cell's real view arrives once SwiftUI
+    /// builds the new identity (WallView ids every cell by
+    /// (arrangement, cell), so it must).
+    @discardableResult
+    func attach(_ nsView: MTKView, arrangement: WallArrangement, cell: Int) -> Bool {
+        let surface = self.surface(arrangement: arrangement, cell: cell)
+        guard nsView === surface.view else {
+            surface.presenter.attach(surface.view)   // keep the built pairing
+            return false
+        }
+        surface.presenter.attach(nsView)
+        return true
+    }
 }
 
 /// The relay a never-yet-pointed pooled surface draws from: a mailbox
@@ -94,9 +117,10 @@ struct PooledTileSurface: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: MTKView, context: Context) {
-        let surface = pool.surface(arrangement: arrangement, cell: cell)
-        surface.presenter.attach(nsView)   // idempotent, keeps the handle fresh
-        bind(surface)
+        // 2.5C: the attach goes THROUGH the pool, which refuses a view
+        // that is not this cell's own (arrangement-change survival).
+        pool.attach(nsView, arrangement: arrangement, cell: cell)
+        bind(pool.surface(arrangement: arrangement, cell: cell))
     }
 
     @MainActor
