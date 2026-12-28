@@ -11,11 +11,11 @@ final class ProcessHUDTests: XCTestCase {
     /// A sample source a test drives: scripted values, last one sticks.
     private final class Script: @unchecked Sendable {
         private let lock = NSLock()
-        private var values: [TimeInterval]
-        init(_ values: [TimeInterval]) { self.values = values }
+        private var values: [TimeInterval?]
+        init(_ values: [TimeInterval?]) { self.values = values }
         func call() -> TimeInterval? {
             lock.lock(); defer { lock.unlock() }
-            return values.count > 1 ? values.removeFirst() : values.first
+            return values.count > 1 ? values.removeFirst() : values.first ?? nil
         }
     }
 
