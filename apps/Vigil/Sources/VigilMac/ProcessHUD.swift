@@ -14,44 +14,30 @@ import SwiftUI
 // invented per-process estimate wearing its clothes. The card's rule
 // stands: no public API, no GPU word on screen.
 
-/// The raw sample: total CPU seconds (user + system) burned by every
-/// thread of THIS process, wall-relevant since the watchdog never
-/// trusts a clock the user can drag — this is monotonic by nature
-/// (CPU time only ever grows).
+/// The raw sample: total CPU seconds (user + system) burned by THIS
+/// process, wall-relevant since the watchdog never trusts a clock the
+/// user can drag — this is monotonic by nature (CPU time only ever
+/// grows).
 enum ProcessCPU {
-    /// Seconds across all live threads, or nil only when the kernel
-    /// refuses the task/thread query. Never an estimate: a failed read
-    /// is no reading.
+    /// Seconds across the whole process, or nil only when the kernel
+    /// refuses the rusage query. Never an estimate: a failed read is
+    /// no reading.
+    ///
+    /// `proc_pid_rusage(RUSAGE_INFO_V2)` — the public per-process
+    /// total, kernel-aggregated over all threads. (Measured,
+    /// 2.5C: `thread_info(THREAD_BASIC_INFO)` works too but
+    /// `THREAD_BASIC_INFO_COUNT` is a C macro Swift does not import —
+    /// the size-of-struct form of the count, and this one call, is the
+    /// smaller and stabler surface.)
     nonisolated static func totalSeconds() -> TimeInterval? {
-        var threads: thread_act_array_t?
-        var count: mach_msg_type_number_t = 0
-        guard task_threads(mach_task_self_, &threads, &count) == KERN_SUCCESS,
-              let threads else { return nil }
-        defer {
-            vm_deallocate(mach_task_self_,
-                          vm_address_t(bitPattern: threads),
-                          vm_size_t(Int(count) * MemoryLayout<thread_t>.stride))
-        }
-        var totalTicks: Double = 0
-        for index in 0..<Int(count) {
-            var info = thread_basic_info()
-            var infoCount = mach_msg_type_number_t(THREAD_BASIC_INFO_COUNT)
-            let status = withUnsafeMutablePointer(to: &info) { raw in
-                raw.withMemoryRebound(to: integer_t.self, capacity: Int(infoCount)) { ints in
-                    thread_info(threads[index], thread_info_flavor_t(THREAD_BASIC_INFO),
-                                ints, &infoCount)
-                }
+        var usage = rusage_info_v2()
+        let code = withUnsafeMutablePointer(to: &usage) { raw in
+            raw.withMemoryRebound(to: (UnsafeMutableRawPointer?).self, capacity: 1) { pp in
+                proc_pid_rusage(getpid(), RUSAGE_INFO_V2, pp)
             }
-            guard status == KERN_SUCCESS else { continue }   // a thread that vanished says nothing
-            totalTicks += Double(info.user_time.seconds) * 1_000_000_000
-                + Double(info.user_time.microseconds) * 1_000
-                + Double(info.system_time.seconds) * 1_000_000_000
-                + Double(info.system_time.microseconds) * 1_000
         }
-        // thread_basic_info times are already absolute (seconds +
-        // microseconds), no mach_timebase conversion needed — the
-        // time_value struct spells its own unit.
-        return totalTicks / 1_000_000_000
+        guard code == 0 else { return nil }
+        return (Double(usage.ri_user_time) + Double(usage.ri_system_time)) / 1_000_000_000
     }
 }
 

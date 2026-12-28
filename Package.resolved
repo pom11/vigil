@@ -1,13 +1,13 @@
 {
-  "originHash" : "5eb473922ebdd38d7fd1e5a2c28a267aa6ee102dfaa45a6e35cbe132db95b10c",
+  "originHash" : "47e59373272adebfc68c341b78c554078c65490935f6d6649b63f070efef78bc",
   "pins" : [
     {
       "identity" : "ipcamkit",
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/steelbrain/IPCamKit.git",
       "state" : {
-        "branch" : "0.5.0",
-        "revision" : "b9440338471a757728ce63f0585c807ca71ea8c8"
+        "revision" : "b9440338471a757728ce63f0585c807ca71ea8c8",
+        "version" : "0.5.0"
       }
     },
     {
