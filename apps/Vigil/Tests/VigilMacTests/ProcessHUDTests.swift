@@ -65,20 +65,30 @@ final class ProcessHUDTests: XCTestCase {
     //    every run.
     func testRealSamplerMovesUnderLoad() async throws {
         let before = try XCTUnwrap(ProcessCPU.totalSeconds())
-        let done = DispatchSemaphore(value: 0)
+        let finished = SpinFinished()
         let spin = Thread {
             Thread.current.threadPriority = 1.0
             let until = Date().addingTimeInterval(1.0)
             var acc = 0.0
             while Date() < until { acc += Double.random(in: 0...1) }
             _ = acc
-            done.signal()
+            finished.set()
         }
         spin.start()
         try await Task.sleep(nanoseconds: 1_400_000_000)
         let after = try XCTUnwrap(ProcessCPU.totalSeconds())
-        done.wait()
+        let joined = await vigilWaitUntil("spin thread done", timeout: 5) { finished.get() }
+        XCTAssertTrue(joined, "the spin thread never finished in 5 s of 1 s of work")
         XCTAssertGreaterThan(after - before, 0.5,
                              "a 1 s spin moved totalSeconds by under 0.5 s")
     }
+}
+
+/// Lock-guarded finish flag (async-safe polling, no semaphore.wait in
+/// an async frame).
+private final class SpinFinished: @unchecked Sendable {
+    private let lock = NSLock()
+    private var done = false
+    func set() { lock.lock(); done = true; lock.unlock() }
+    func get() -> Bool { lock.lock(); defer { lock.unlock() }; return done }
 }
