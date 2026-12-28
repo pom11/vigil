@@ -34,7 +34,31 @@ cleanup() {
 trap cleanup EXIT
 
 echo "== local RTSP source =="
-"$ROOT/scripts/teststream.sh" status 2>/dev/null || "$ROOT/scripts/teststream.sh" start
+# LIVENESS, not presence: right after `teststream.sh stop` (the trap of a
+# previous run), `docker ps` still lists the stopping container, so a bare
+# `status || start` guard passes while :8554 REFUSES connections - the
+# soak then dials a dead port and the production backoff never gives up
+# (MEASURED 2.5C: the 10-min leg hung an hour on SO_ERROR 61 at
+# 127.0.0.1:8554). Ask the port itself: a TCP connect answers only when
+# mediamtx is really up.
+port_up() {
+    nc -z -G 2 127.0.0.1 8554 >/dev/null 2>&1
+}
+
+if ! port_up; then
+    "$ROOT/scripts/teststream.sh" stop 2>/dev/null || true
+    "$ROOT/scripts/teststream.sh" start
+    waited=0
+    while ! port_up; do
+        waited=$((waited + 2))
+        if [ "$waited" -ge 60 ]; then
+            echo "teststream: rtsp port never came up - refusing to soak a dead port" >&2
+            exit 1
+        fi
+        sleep 2
+    done
+fi
+"$ROOT/scripts/teststream.sh" status
 
 echo "== opt-in marker =="
 touch "$MARKER"
