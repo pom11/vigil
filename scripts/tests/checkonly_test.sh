@@ -160,9 +160,20 @@ assert_rc trailing_comma_ok 0
 # 10. the token `all` is valid: in a dir with no package and no git the
 #     steps RUN and fail fast — battery rc 1 (a failed step), never rc 2
 #     (a refused name). Proves validation does not reject the default.
-run_check "all" "$d_empty"
-assert_rc all_token_passes_validation 1
-assert_absent all_token_not_usage "unknown step"
+#     VIGIL_GATES_NESTED=1: this inner battery would otherwise reach its
+#     own gates step and relaunch this very harness (recursion guard,
+#     honoured by check.sh's gates step).
+ALL_OUT=$(VIGIL_CHECK_ONLY=all VIGIL_CHECK_DIR="$d_empty" \
+          VIGIL_GATES_NESTED=1 VIGIL_CONFIG="$WORKROOT/cfg.toml" \
+          bash "$CHECK" 2>&1); ALL_RC=$?
+if [ "$ALL_RC" = "1" ] && ! printf '%s\n' "$ALL_OUT" | grep -q "unknown step"; then
+  printf 'PASS %-22s rc=1, no usage refusal\n' "all_token_passes"
+  passn=$((passn + 1))
+else
+  printf 'FAIL %-22s rc=%s\n' "all_token_passes" "$ALL_RC"
+  printf '%s\n' "$ALL_OUT"
+  failn=$((failn + 1))
+fi
 
 # --- summary -------------------------------------------------------------------
 printf 'checkonly_test: %d/%d passed\n' "$passn" "$((passn + failn))"
