@@ -42,6 +42,34 @@ $ ffprobe rtsp://127.0.0.1:8554/main   # expects: h264, 1920x1080
 $ ffprobe rtsp://127.0.0.1:8554/sub    # expects: hevc, 640x360
 ```
 
+## Checks: `scripts/check.sh`
+
+CI runs `bash scripts/check.sh` as its battery — run it locally before
+pushing to see the same verdicts. One table row per step:
+
+| Step | What it checks |
+| --- | --- |
+| `build` | `swift build` |
+| `test` | `swift test` (skipped by `--quick`) |
+| `hygiene` | `scripts/hygiene.sh` — private addresses, forbidden trailers, PEM headers |
+| `scrub` | forbidden strings in the diff vs the base, plus hosts from the local config (values never printed) |
+| `gates` | the gate scripts' own harnesses under `scripts/tests/` |
+| `smoke` | RTSP test-source liveness — runs only with `VIGIL_STREAM_SMOKE=1` |
+
+Settings (env):
+
+- `VIGIL_CHECK_ONLY` — comma list of steps to run (default `all`).
+  Unknown names are refused with exit 2 and the valid list; a typo can no
+  longer skip every step and still report green. If no step ends up
+  running, the battery exits 2 with `NOT green`, never 0.
+- `VIGIL_CHECK_DIR` — repo to run against (default: this repo root).
+- `VIGIL_SCRUB_BASE` — diff base for `scrub` (default `origin/main`).
+- `VIGIL_LOG_RANGE` — commit-message range passed to `hygiene.sh`.
+- `VIGIL_CONFIG` — config path: `scrub` harvests host values from it, and
+  the test run inherits it as its state directory. When unset, check.sh
+  gives the test run a fresh mktemp sandbox instead.
+- `VIGIL_STREAM_SMOKE=1` — run the `smoke` step.
+
 ## Pull requests
 
 Open a **draft** PR from a branch off `main`; the maintainer reviews and
