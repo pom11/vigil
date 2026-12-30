@@ -8,15 +8,21 @@
 #   scrub    forbidden-string scan of the diff vs the base + local-config
 #            host check: any `host` value from the local config that appears
 #            in tracked files or the diff fails (value never printed)
+#   gates    the gate scripts' own harnesses, scripts/tests/*_test.sh —
+#            hygiene.sh and this script's counting are only as good as
+#            those, so CI and check.sh both run them
 #   smoke    RTSP test-source liveness (scripts/teststream.sh check); runs ONLY
 #            when VIGIL_STREAM_SMOKE=1 (Phase 2 expands this into the full
 #            probe smoke)
 #
 # Prints a `step | rc | detail` table (test count, warning count) and exits
-# non-zero if any step fails.
+# non-zero if any step fails, or if no step ran at all.
 #
 # Usage:   scripts/check.sh [--quick]
-# Env:     VIGIL_CHECK_ONLY   comma list of steps to run (default: all)
+#          VIGIL_CHECK_ONLY   comma list of steps to run (default: all).
+#                            Unknown names are a usage error: exit 2 with
+#                            the bad token and the valid list — a typo
+#                            used to skip every step and still print green.
 #          VIGIL_CHECK_DIR    repo to run against (default: this repo root)
 #          VIGIL_LOG_RANGE    commit-message range passed to hygiene.sh
 #          VIGIL_SCRUB_BASE   diff base (default: origin/main)
@@ -57,6 +63,31 @@ fi
 
 ONLY=${VIGIL_CHECK_ONLY:-all}
 
+# A typo in ONLY used to match no step: every row printed `skipped`,
+# skipped rows are not failures, and the battery still printed "all steps
+# green", rc 0 — the merge gate reporting success off zero executed work.
+# Validate against the literal step list BEFORE anything runs. Empty
+# tokens (from "", ",", "a,,b") are tolerated here and land in the
+# "no step ran" verdict at the bottom; unknown tokens are a usage error
+# naming the token and the valid names.
+bad=""
+set -f              # the tokens are user input: never glob them
+old_ifs=$IFS
+IFS=,
+for tok in $ONLY; do
+  case "$tok" in
+    all|build|test|hygiene|scrub|smoke|gates) ;;
+    *) bad="${bad:+$bad, }$tok" ;;
+  esac
+done
+IFS=$old_ifs
+set +f
+if [ -n "$bad" ]; then
+  echo "check.sh: unknown step(s) in VIGIL_CHECK_ONLY: ${bad}" >&2
+  echo "valid steps: all, build, test, hygiene, scrub, smoke, gates" >&2
+  exit 2
+fi
+
 # --- config sandbox -----------------------------------------------------------
 # VIGIL_CONFIG has two roles here, deliberately kept apart:
 #   REAL_VIGIL_CONFIG — the operator's actual config (the environment value
@@ -83,6 +114,7 @@ only() { # only <step> -> 0 when the step must run
 NMS=()
 RCS=()
 DTS=()
+RUNN=0   # steps actually EXECUTED; a battery that ran nothing is never green
 step_add() { NMS+=("$1"); RCS+=("$2"); DTS+=("$3"); }
 
 first_error() { # first_error <captured-output> -> first error: line, or last line
@@ -101,6 +133,7 @@ if only build; then
   else
     bdet=$(first_error "$bldout")
   fi
+  RUNN=$((RUNN + 1))
   step_add build "$brc" "$bdet"
 else
   step_add build - "skipped (VIGIL_CHECK_ONLY)"
@@ -146,6 +179,7 @@ else
   else
     tdet=$(first_error "$tstout")
   fi
+  RUNN=$((RUNN + 1))
   step_add test "$trc" "$tdet"
 fi
 
@@ -160,6 +194,7 @@ if only hygiene; then
     hdet="${hviol} violation(s) — see output above"
     printf '%s\n' "$hygout"
   fi
+  RUNN=$((RUNN + 1))
   step_add hygiene "$hrc" "$hdet"
 else
   step_add hygiene - "skipped (VIGIL_CHECK_ONLY)"
@@ -169,8 +204,10 @@ fi
 if only scrub; then
   BASE_REF=${VIGIL_SCRUB_BASE:-origin/main}
   if ! git rev-parse --verify "$BASE_REF" >/dev/null 2>&1; then
+    RUNN=$((RUNN + 1))
     step_add scrub 2 "no ${BASE_REF} — cannot scrub diff (fetch the base)"
   elif ! git rev-parse -q --verify HEAD >/dev/null 2>&1; then
+    RUNN=$((RUNN + 1))
     step_add scrub 2 "no HEAD commit"
   else
     src=0
@@ -218,10 +255,51 @@ if only scrub; then
     else
       sdet="see lines above"
     fi
+    RUNN=$((RUNN + 1))
     step_add scrub "$src" "$sdet"
   fi
 else
   step_add scrub - "skipped (VIGIL_CHECK_ONLY)"
+fi
+
+# --- gates: the gate scripts' own harnesses -----------------------------------
+# scripts/hygiene.sh and this script's test-counting carry the anti-leak
+# guarantee, and their harnesses under scripts/tests/ used to be invoked
+# by nothing: the gate could regress and fail open undetected. check.sh
+# runs them, and the CI hygiene job invokes the same scripts directly.
+if only gates; then
+  if [ "${VIGIL_GATES_NESTED:-0}" = "1" ]; then
+    # This check.sh is running inside a gate harness (one of them replays
+    # check.sh per case). The harnesses are already executing one level
+    # up — re-running them here is pure recursion. Internal seam, set by
+    # this step and by checkonly_test.sh, not operator config.
+    step_add gates - "skipped (nested check.sh inside a gate harness)"
+  else
+    grc=0
+    for ht in hygiene_test.sh testcount_test.sh checkonly_test.sh; do
+      if [ ! -f "$SELF_DIR/tests/$ht" ]; then
+        echo "gates: missing harness scripts/tests/$ht"
+        grc=1
+        continue
+      fi
+      tout=$(VIGIL_GATES_NESTED=1 bash "$SELF_DIR/tests/$ht" 2>&1)
+      trc=$?
+      if [ "$trc" -ne 0 ]; then
+        printf '%s\n' "$tout"
+        echo "gates: $ht FAILED (rc=$trc)"
+        grc=1
+      fi
+    done
+    if [ "$grc" -eq 0 ]; then
+      gdet="gate harnesses pass"
+    else
+      gdet="gate harness failure(s) — see output above"
+    fi
+    RUNN=$((RUNN + 1))
+    step_add gates "$grc" "$gdet"
+  fi
+else
+  step_add gates - "skipped (VIGIL_CHECK_ONLY)"
 fi
 
 # --- smoke (opt-in, expanded in Phase 2) -------------------------------------
@@ -247,6 +325,7 @@ if only smoke; then
       mrc=2
       mdet="VIGIL_STREAM_SMOKE=1 but scripts/teststream.sh is missing"
     fi
+    RUNN=$((RUNN + 1))
     step_add smoke "$mrc" "$mdet"
   else
     step_add smoke - "skipped (set VIGIL_STREAM_SMOKE=1)"
@@ -274,6 +353,17 @@ done
 if [ "$failn" -gt 0 ]; then
   echo "check.sh: FAILED ($failn step(s))"
   exit 1
+fi
+if [ "$RUNN" -eq 0 ]; then
+  # Every requested step got skipped (--quick covering the only selection,
+  # an opt-in left off, or ONLY made of empty tokens): nothing was
+  # verified, so nothing may be called green.
+  why="VIGIL_CHECK_ONLY=${ONLY}"
+  if [ "$QUICK" -eq 1 ]; then
+    why="${why}, --quick"
+  fi
+  echo "check.sh: NOT green — no step ran (${why})" >&2
+  exit 2
 fi
 echo "check.sh: all steps green"
 exit 0

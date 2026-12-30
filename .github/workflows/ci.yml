@@ -76,3 +76,14 @@ jobs:
         env:
           VIGIL_LOG_RANGE: origin/main..HEAD
         run: bash scripts/hygiene.sh .
+
+      - name: Gate harnesses
+        run: |
+          # The harnesses for scripts/hygiene.sh and scripts/check.sh —
+          # invoked directly here so a gate-script regression reddens the
+          # hygiene job even when the build-test job is red for an
+          # unrelated toolchain reason. scripts/check.sh runs the same
+          # three via its `gates` step.
+          bash scripts/tests/hygiene_test.sh
+          bash scripts/tests/testcount_test.sh
+          bash scripts/tests/checkonly_test.sh

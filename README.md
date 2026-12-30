@@ -111,7 +111,8 @@ app per `apps/Vigil/README.md`).
 `docs/acceptance-runbook.md` — the operator-run phase gate on real devices:
 exact invocations, expected output, device-safety rules.
 `apps/Vigil/README.md` — app build and test. `CONTRIBUTING.md` — dev setup,
-local RTSP test source. `ROADMAP.md` — phases. Design, plan, research:
+the `scripts/check.sh` battery and its settings, local RTSP test source.
+`ROADMAP.md` — phases. Design, plan, research:
 `docs/design`, `docs/plans`, `docs/research`.
 
 Built on [IPCamKit](https://github.com/steelbrain/IPCamKit) (RTSP) and
