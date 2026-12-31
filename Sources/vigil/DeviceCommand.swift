@@ -185,6 +185,9 @@ extension CommandError {
         case .maxChannelsOutOfRange:
             return CommandError(.usage, (error as LocalizedError).errorDescription
                                 ?? "max_channels must be a channel count: 1...256")
+        case .portOutOfRange:
+            return CommandError(.usage, (error as LocalizedError).errorDescription
+                                ?? "a configured port is outside 1...65535")
         }
     }
 }

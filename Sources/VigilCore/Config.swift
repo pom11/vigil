@@ -38,6 +38,12 @@ public enum ConfigError: Error, Equatable, Sendable {
     /// false empty recorder that invites a delete-and-re-add, which
     /// additionally wipes the device's lockout budget.
     case maxChannelsOutOfRange(deviceId: String)
+    /// A device table's `http_port` or `rtsp_port` outside 1...65535
+    /// (`http_port` may also carry the 0 that means "no HTTP API"). A
+    /// port no socket can ever open decoded clean and first failed at
+    /// request time as a device fault naming host and port — operators
+    /// debugged healthy cameras instead of the typo in their own file.
+    case portOutOfRange(deviceId: String, field: String)
 }
 
 extension ConfigError: LocalizedError {
@@ -57,6 +63,8 @@ extension ConfigError: LocalizedError {
             return "\(who) has the key '\(key)', which vigil does not know — it would be silently ignored and the default used. Fix the spelling or remove the line; `vigil device ls` shows what is actually configured."
         case .maxChannelsOutOfRange(let deviceId):
             return "device '\(deviceId)' has a max_channels outside 1...256 — a recorder has at least one channel, and 0 would make it read as an empty one. Correct the number in vigil.toml; the device itself was not touched."
+        case .portOutOfRange(let deviceId, let field):
+            return "device '\(deviceId)' has a \(field) outside 1...65535 — no socket can ever open against it. Correct the number in vigil.toml; `http_port = 0` is the way to say 'no HTTP API'."
         default:
             return nil
         }
@@ -143,6 +151,16 @@ public struct DeviceConfig: Codable, Sendable, Equatable {
         let http = try c.decodeIfPresent(Int.self, forKey: .httpPort)
         self.httpPort = (http == 0) ? nil : http
         self.rtspPort = try c.decodeIfPresent(Int.self, forKey: .rtspPort) ?? 554
+        // 2.2: the range the `add` path already checks, applied to the
+        // file too — a port no socket can open must die at load, naming
+        // the field, not weeks later as a device fault at request time.
+        // `http_port = 0` keeps its meaning: absent-or-zero, no HTTP API.
+        if let http = self.httpPort, !(1...65535).contains(http) {
+            throw ConfigError.portOutOfRange(deviceId: self.id, field: "http_port")
+        }
+        guard (1...65535).contains(self.rtspPort) else {
+            throw ConfigError.portOutOfRange(deviceId: self.id, field: "rtsp_port")
+        }
         self.tls = try c.decodeIfPresent(Bool.self, forKey: .tls) ?? false
         self.username = try c.decode(String.self, forKey: .username)
         self.tlsPin = try c.decodeIfPresent(String.self, forKey: .tlsPin)

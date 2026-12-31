@@ -336,6 +336,51 @@ final class ConfigTests: XCTestCase {
         }
     }
 
+    /// 2.2: a file-edited port outside 1...65535 used to decode clean and
+    /// first fail at request time as the device-fault exit 3, naming host
+    /// and port — operators debugged healthy cameras instead of their own
+    /// typo. The decoder now applies the range the `add` path already
+    /// checks, at load, naming the field.
+    func testRejectsPortsOutOfRangeAtLoad() throws {
+        for (key, bad) in [("rtsp_port", "70000"), ("rtsp_port", "-1"),
+                           ("http_port", "65536"), ("http_port", "-80")] {
+            let toml = """
+            [[devices]]
+            id = "cam-1"
+            vendor = "axis"
+            host = "192.0.2.90"
+            \(key) = \(bad)
+            username = "root"
+            """
+            let url = try temporaryConfigURL()
+            defer { try? FileManager.default.removeItem(at: url) }
+            try toml.write(to: url, atomically: true, encoding: .utf8)
+            XCTAssertThrowsError(try VigilConfig.load(from: url), "\(key) = \(bad)") { error in
+                XCTAssertEqual(error as? ConfigError, .portOutOfRange(deviceId: "cam-1", field: key))
+                XCTAssertTrue(error.localizedDescription.contains(key))
+            }
+        }
+        // The special spellings of the HTTP port stay legal: absent, and
+        // the 0 that means "no HTTP API".
+        for httpLine in ["", "http_port = 0", "http_port = 443"] {
+            let toml = """
+            [[devices]]
+            id = "cam-1"
+            vendor = "axis"
+            host = "192.0.2.90"
+            \(httpLine)
+            rtsp_port = 554
+            username = "root"
+            """
+            let url = try temporaryConfigURL()
+            defer { try? FileManager.default.removeItem(at: url) }
+            try toml.write(to: url, atomically: true, encoding: .utf8)
+            let config = try VigilConfig.load(from: url)
+            XCTAssertEqual(config.devices.first?.httpPort,
+                           httpLine.isEmpty || httpLine == "http_port = 0" ? nil : 443)
+        }
+    }
+
     func testDefaultURLHonorsEnvironmentOverride() {
         // The environment IS the subject, so this test owns it outright:
         // setenv/unsetenv around, never an ambient value. An inherited
