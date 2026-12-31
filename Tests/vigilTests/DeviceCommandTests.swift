@@ -23,6 +23,48 @@ import VigilTestKit
 // the codes the plan fixed.
 final class DeviceCommandTests: XCTestCase {
 
+    /// 3.3: `lockout.clear(id)` ran outside any guard. A corrupt lockout
+    /// state file therefore made a COMPLETED add — Keychain written,
+    /// config saved — exit 2, and the re-run answered "already
+    /// configured": an operator mid-setup could not tell from the exit
+    /// code whether the device was registered. Clearing the one-try
+    /// budget is a bonus the add grants itself, never a condition of it:
+    /// a failure now lands in the output as a warning, and the add
+    /// still succeeds.
+    func testAddCompletesAndWarnsWhenTheLockoutFileIsCorrupt() async throws {
+        let dir = try tempDirectory()
+        let lockoutFile = dir.appendingPathComponent("lockout.json")
+        try "not even close to json".write(to: lockoutFile, atomically: true, encoding: .utf8)
+        _ = CapturedOutput.drain()
+        let deps = CommandDeps(
+            configURL: dir.appendingPathComponent("vigil.toml"),
+            secrets: MemorySecretStore(),
+            lockout: LockoutGuard(fileURL: lockoutFile),
+            output: CapturedOutput.make(json: false),
+            drivers: { device, secrets, lockout in
+                FakeDriver(device: device, secrets: secrets, lockout: lockout)
+            },
+            secretReader: { _ in "invented-test-password" },
+            pinLearner: { _ in throw DeviceError.unreachable },
+            confirmer: { _ in true }
+        )
+
+        try await DeviceAdd(id: "cam", vendor: .axis, host: "192.0.2.99",
+                            httpPort: 80, noHTTP: false, rtspPort: 554, tls: false,
+                            user: "root", pin: nil, name: nil,
+                            secretSource: .stdin)
+            .run(deps: deps)
+
+        let written = try String(contentsOf: deps.configURL, encoding: .utf8)
+        XCTAssertTrue(written.contains("cam"), "the add reached the config: \(written)")
+        let captured = CapturedOutput.drain()
+        XCTAssertTrue(captured.stdout.contains("added cam"),
+                      "the operator hears the add succeeded: \(captured.combined)")
+        XCTAssertTrue(captured.stdout.localizedCaseInsensitiveContains("could not clear")
+                        && captured.stdout.localizedCaseInsensitiveContains("WARNING"),
+                      "and hears, unmissably, that the stored rejection survived: \(captured.combined)")
+    }
+
     // MARK: - Harness
 
     /// A command environment with no terminal, no Keychain, no disk outside a

@@ -20,6 +20,30 @@ public enum ConfigError: Error, Equatable, Sendable {
     case plaintextCredentialKey(deviceId: String?, key: String)
     /// The config directory could not be created or written.
     case writeFailed(String)
+    /// A device table's `tls_pin` can never match a served fingerprint.
+    /// A typo'd pin that decodes anyway fails the blind compare at request
+    /// time, and the remediation then names the SERVED value — so one
+    /// mistyped character would tell the operator to overwrite a correct
+    /// pin with an impostor's. It is therefore refused at load, in the
+    /// same 64-hex form the `add` path already checks.
+    case invalidTlsPin(deviceId: String)
+    /// The config file carries a key vigil does not know. A keyed decoder
+    /// reads only declared keys, so a misspelled one (`rtsp_prot` for
+    /// `rtsp_port`) silently kept the default: the device was dialed at
+    /// the wrong port forever with no output saying a key was skipped.
+    /// `deviceId` is the device table the key sits in, nil at the top level.
+    case unknownConfigKey(key: String, deviceId: String?)
+    /// A device table's `max_channels` outside 1...256. A zero decoded
+    /// clean and read as "this recorder has no channels" at exit 0 — a
+    /// false empty recorder that invites a delete-and-re-add, which
+    /// additionally wipes the device's lockout budget.
+    case maxChannelsOutOfRange(deviceId: String)
+    /// A device table's `http_port` or `rtsp_port` outside 1...65535
+    /// (`http_port` may also carry the 0 that means "no HTTP API"). A
+    /// port no socket can ever open decoded clean and first failed at
+    /// request time as a device fault naming host and port — operators
+    /// debugged healthy cameras instead of the typo in their own file.
+    case portOutOfRange(deviceId: String, field: String)
 }
 
 extension ConfigError: LocalizedError {
@@ -32,6 +56,15 @@ extension ConfigError: LocalizedError {
         case .plaintextCredentialKey(let deviceId, let key):
             let who = deviceId.map { "device '\($0)'" } ?? "a device"
             return "\(who) has \(key) in the config file — a password there is ignored by vigil and readable by anyone with the file. Remove that line and store the secret in the Keychain instead (service io.github.pom11.vigil, account = the device id)."
+        case .invalidTlsPin(let deviceId):
+            return "device '\(deviceId)' has a tls_pin that is not a SHA-256 fingerprint — it must be 64 hex characters, the form the device prints (spaces, colons, dots and dashes between the pairs are fine). Correct the value yourself; never copy a served fingerprint into the file without checking it against the device out of band. To see what a device serves, remove the tls_pin line and run any command against the device."
+        case .unknownConfigKey(let key, let deviceId):
+            let who = deviceId.map { "device '\($0)'" } ?? "vigil.toml"
+            return "\(who) has the key '\(key)', which vigil does not know — it would be silently ignored and the default used. Fix the spelling or remove the line; `vigil device ls` shows what is actually configured."
+        case .maxChannelsOutOfRange(let deviceId):
+            return "device '\(deviceId)' has a max_channels outside 1...256 — a recorder has at least one channel, and 0 would make it read as an empty one. Correct the number in vigil.toml; the device itself was not touched."
+        case .portOutOfRange(let deviceId, let field):
+            return "device '\(deviceId)' has a \(field) outside 1...65535 — no socket can ever open against it. Correct the number in vigil.toml; `http_port = 0` is the way to say 'no HTTP API'."
         default:
             return nil
         }
@@ -118,11 +151,38 @@ public struct DeviceConfig: Codable, Sendable, Equatable {
         let http = try c.decodeIfPresent(Int.self, forKey: .httpPort)
         self.httpPort = (http == 0) ? nil : http
         self.rtspPort = try c.decodeIfPresent(Int.self, forKey: .rtspPort) ?? 554
+        // 2.2: the range the `add` path already checks, applied to the
+        // file too — a port no socket can open must die at load, naming
+        // the field, not weeks later as a device fault at request time.
+        // `http_port = 0` keeps its meaning: absent-or-zero, no HTTP API.
+        if let http = self.httpPort, !(1...65535).contains(http) {
+            throw ConfigError.portOutOfRange(deviceId: self.id, field: "http_port")
+        }
+        guard (1...65535).contains(self.rtspPort) else {
+            throw ConfigError.portOutOfRange(deviceId: self.id, field: "rtsp_port")
+        }
         self.tls = try c.decodeIfPresent(Bool.self, forKey: .tls) ?? false
         self.username = try c.decode(String.self, forKey: .username)
         self.tlsPin = try c.decodeIfPresent(String.self, forKey: .tlsPin)
+        // 2.3: the same 64-hex check the `add` path applies. A pin that
+        // can never match decodes as a wrong-answer today: the request-time
+        // failure then names the SERVED value as the fix, so a typo'd pin
+        // instructs the operator to adopt an impostor's fingerprint.
+        if let pin = self.tlsPin {
+            let normalized = TLSPin.normalized(pin)
+            guard normalized.count == 64, normalized.allSatisfy({ $0.isHexDigit }) else {
+                throw ConfigError.invalidTlsPin(deviceId: self.id)
+            }
+        }
         self.name = try c.decodeIfPresent(String.self, forKey: .name)
         self.maxChannels = try c.decodeIfPresent(Int.self, forKey: .maxChannels) ?? 16
+        // 2.4: a channel count has a floor of one and a top that only a
+        // typed mistake passes. 0 especially must not decode: it reads as
+        // "this recorder has no channels", a wrong answer that invites a
+        // delete-and-re-add and wipes the device's lockout budget with it.
+        guard (1...256).contains(self.maxChannels) else {
+            throw ConfigError.maxChannelsOutOfRange(deviceId: self.id)
+        }
         try Config.validate(deviceId: self.id)
     }
 
@@ -208,6 +268,12 @@ public struct VigilConfig: Codable, Sendable, Equatable {
         // documented to propagate out of decode, so re-throw ours as-is.
         let decoder = TOMLDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
+        // 2.5 ahead of the typed decode: a keyed container reads only the
+        // keys it declares, so a misspelled one is SKIPPED, silently, and
+        // the default applies. One cheap raw pass compares the file's own
+        // spellings against what vigil declares; anything else is named
+        // and refused before a single value is honoured.
+        try Config.rejectUnknownKeys(in: data)
         do {
             return try decoder.decode(VigilConfig.self, from: data)
         } catch let e as ConfigError {
@@ -251,6 +317,48 @@ public struct VigilConfig: Codable, Sendable, Equatable {
 enum Config {
     /// The device-id pattern from the plan: `^[a-z0-9][a-z0-9-]{0,31}$`.
     static let deviceIdPattern = "^[a-z0-9][a-z0-9-]{0,31}$"
+
+    /// Device-table keys vigil knows, spelled as a file may write them:
+    /// the snake_case file form, and the camelCase form that
+    /// `.convertFromSnakeCase` passes through untouched (measured: it
+    /// decodes today, so refusing it now would break a working file).
+    /// The three credential keys are listed because their OWN check —
+    /// plaintextCredentialKey, with the password-shaped message — is the
+    /// one that must report them; this gate stays silent on them.
+    static let knownDeviceKeys: Set<String> = [
+        "id", "vendor", "host", "username", "tls", "name",
+        "http_port", "rtsp_port", "tls_pin", "max_channels",
+        "httpPort", "rtspPort", "tlsPin", "maxChannels",
+        "password", "passwd", "secret",
+    ]
+
+    /// Reject keys vigil does not know, before the typed decoder — which
+    /// reads only declared keys and would skip anything else without a
+    /// word — gets to honour the rest of the file. Sorted key order keeps
+    /// the reported key stable for a hand-written file.
+    static func rejectUnknownKeys(in data: Data) throws {
+        // Raw pass, identity key strategy: these are the file's own
+        // spellings being compared. A document this cannot even read is
+        // the typed decoder's problem to report, not this gate's.
+        let doc: [String: TOMLValue]
+        do {
+            doc = try TOMLDecoder().decode([String: TOMLValue].self, from: data)
+        } catch {
+            return
+        }
+        if let stray = doc.keys.sorted().first(where: { $0 != "devices" }) {
+            throw ConfigError.unknownConfigKey(key: stray, deviceId: nil)
+        }
+        guard case .array(let tables)? = doc["devices"] else { return }
+        for table in tables {
+            guard case .table(let keys) = table else { continue }  // malformed entries: the typed decode reports
+            var deviceId: String?
+            if case .string(let id)? = keys["id"] { deviceId = id }
+            if let stray = keys.keys.sorted().first(where: { !knownDeviceKeys.contains($0) }) {
+                throw ConfigError.unknownConfigKey(key: stray, deviceId: deviceId)
+            }
+        }
+    }
 
     static func validate(deviceId id: String) throws {
         guard id.range(of: deviceIdPattern, options: .regularExpression) != nil else {

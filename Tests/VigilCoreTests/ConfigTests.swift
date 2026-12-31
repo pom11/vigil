@@ -23,7 +23,7 @@ final class ConfigTests: XCTestCase {
             DeviceConfig(
                 id: "doorbell", vendor: .axis, host: "192.0.2.11",
                 httpPort: nil, rtspPort: 554, tls: true, username: "root",
-                tlsPin: "AAECAwQFBgc=", maxChannels: 4
+                tlsPin: String(repeating: "a1", count: 32), maxChannels: 4
             ),
         ]
     }
@@ -169,7 +169,7 @@ final class ConfigTests: XCTestCase {
         username = "root"
         http_port = 80
         tls = false
-        tls_pin = "AAECAwQFBgc="
+        tls_pin = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
         name = "Porch"
         """
         let url = try temporaryConfigURL()
@@ -177,7 +177,208 @@ final class ConfigTests: XCTestCase {
         try toml.write(to: url, atomically: true, encoding: .utf8)
         let config = try VigilConfig.load(from: url)
         XCTAssertEqual(config.devices.count, 1)
-        XCTAssertEqual(config.devices[0].tlsPin, "AAECAwQFBgc=")
+        XCTAssertEqual(config.devices[0].tlsPin, "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1")
+    }
+
+    /// 2.3: a file-edited `tls_pin` used to decode as a plain String, fail
+    /// the blind compare at request time, and the remediation named the
+    /// SERVED value — so a one-character typo told the operator to
+    /// overwrite a correct pin with an impostor's. The load-time guard
+    /// refuses any pin that cannot be a SHA-256 fingerprint, in the same
+    /// 64-hex form the `add` path already checks.
+    func testRejectsMalformedTlsPinAtLoad() throws {
+        let hex64 = String(repeating: "ab", count: 32)
+        for pin in [String(hex64.dropLast()), "aabbcc", "z" + String(hex64.dropFirst())] {
+            let toml = """
+            [[devices]]
+            id = "cam-1"
+            vendor = "axis"
+            host = "192.0.2.60"
+            http_port = 443
+            tls = true
+            username = "root"
+            tls_pin = "\(pin)"
+            """
+            let url = try temporaryConfigURL()
+            defer { try? FileManager.default.removeItem(at: url) }
+            try toml.write(to: url, atomically: true, encoding: .utf8)
+            XCTAssertThrowsError(try VigilConfig.load(from: url), "pin \(pin.count) chars") { error in
+                XCTAssertEqual(error as? ConfigError, .invalidTlsPin(deviceId: "cam-1"))
+                // Never the pin's value, always the field an operator can fix.
+                XCTAssertTrue(error.localizedDescription.contains("tls_pin"))
+            }
+        }
+        // The tolerated spellings survive: uppercase, colon-separated, same pin.
+        let coloned = stride(from: 0, to: hex64.count, by: 2)
+            .map { hex64[hex64.index(hex64.startIndex, offsetBy: $0)..<hex64.index(hex64.startIndex, offsetBy: $0 + 2)].uppercased() }
+            .joined(separator: ":")
+        let okToml = """
+        [[devices]]
+        id = "cam-1"
+        vendor = "axis"
+        host = "192.0.2.60"
+        tls = true
+        username = "root"
+        tls_pin = "\(coloned)"
+        """
+        let okURL = try temporaryConfigURL()
+        defer { try? FileManager.default.removeItem(at: okURL) }
+        try okToml.write(to: okURL, atomically: true, encoding: .utf8)
+        let config = try VigilConfig.load(from: okURL)
+        XCTAssertEqual(config.devices.first?.tlsPin, coloned)
+    }
+
+    /// 2.5: a keyed container reads only declared keys, so a misspelled
+    /// one — `rtsp_prot` for `rtsp_port` — was silently skipped and the
+    /// default applied: vigil dials the wrong port forever with no output
+    /// saying a key was skipped. The load now rejects any key it does not
+    /// know, per device table and at the top level.
+    func testRejectsUnknownKeysAtLoad() throws {
+        // The classic typo: the file says 8554, the device gets 554.
+        let typo = """
+        [[devices]]
+        id = "cam-1"
+        vendor = "axis"
+        host = "192.0.2.70"
+        rtsp_prot = 8554
+        username = "root"
+        """
+        let url = try temporaryConfigURL()
+        defer { try? FileManager.default.removeItem(at: url) }
+        try typo.write(to: url, atomically: true, encoding: .utf8)
+        XCTAssertThrowsError(try VigilConfig.load(from: url)) { error in
+            XCTAssertEqual(error as? ConfigError, .unknownConfigKey(key: "rtsp_prot", deviceId: "cam-1"))
+            let message = error.localizedDescription
+            XCTAssertTrue(message.contains("rtsp_prot"), "message must name the key: \(message)")
+            XCTAssertTrue(message.contains("cam-1"), "and the device it was written under: \(message)")
+        }
+
+        // A top-level stray table is a stray key too.
+        let strayTop = """
+        [watch]
+        interval = 5
+
+        [[devices]]
+        id = "cam-1"
+        vendor = "axis"
+        host = "192.0.2.70"
+        username = "root"
+        """
+        let topURL = try temporaryConfigURL()
+        defer { try? FileManager.default.removeItem(at: topURL) }
+        try strayTop.write(to: topURL, atomically: true, encoding: .utf8)
+        XCTAssertThrowsError(try VigilConfig.load(from: topURL)) { error in
+            XCTAssertEqual(error as? ConfigError, .unknownConfigKey(key: "watch", deviceId: nil))
+        }
+
+        // Both current spellings of every declared key still load: the
+        // snake_case file form and the camelCase form that
+        // .convertFromSnakeCase passes through unchanged.
+        let both = """
+        [[devices]]
+        id = "cam-1"
+        vendor = "axis"
+        host = "192.0.2.70"
+        http_port = 80
+        rtspPort = 554
+        tls = true
+        tls_pin = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        username = "root"
+        name = "Porch"
+        maxChannels = 8
+        """
+        let okURL = try temporaryConfigURL()
+        defer { try? FileManager.default.removeItem(at: okURL) }
+        try both.write(to: okURL, atomically: true, encoding: .utf8)
+        let config = try VigilConfig.load(from: okURL)
+        XCTAssertEqual(config.devices.first?.rtspPort, 554)
+        XCTAssertEqual(config.devices.first?.maxChannels, 8)
+    }
+
+    /// 2.4: `max_channels = 0` used to decode clean and read as "this
+    /// recorder has no channels" at exit 0 — a false empty recorder that
+    /// invites a delete-and-re-add, which additionally wipes the device's
+    /// lockout budget. One channel now has to be at least one; the top
+    /// bound is a typed mistake, not a working NVR.
+    func testRejectsMaxChannelsOutsideOneToTwoHundredFiftySix() throws {
+        for bad in [0, -1, 257, 100000] {
+            let toml = """
+            [[devices]]
+            id = "nvr-1"
+            vendor = "hikvision"
+            host = "192.0.2.80"
+            username = "admin"
+            max_channels = \(bad)
+            """
+            let url = try temporaryConfigURL()
+            defer { try? FileManager.default.removeItem(at: url) }
+            try toml.write(to: url, atomically: true, encoding: .utf8)
+            XCTAssertThrowsError(try VigilConfig.load(from: url), "max_channels = \(bad)") { error in
+                XCTAssertEqual(error as? ConfigError, .maxChannelsOutOfRange(deviceId: "nvr-1"))
+                XCTAssertTrue(error.localizedDescription.contains("max_channels"))
+            }
+        }
+        // The ends of the accepted range still load.
+        for good in [1, 256] {
+            let toml = """
+            [[devices]]
+            id = "nvr-1"
+            vendor = "hikvision"
+            host = "192.0.2.80"
+            username = "admin"
+            max_channels = \(good)
+            """
+            let url = try temporaryConfigURL()
+            defer { try? FileManager.default.removeItem(at: url) }
+            try toml.write(to: url, atomically: true, encoding: .utf8)
+            let config = try VigilConfig.load(from: url)
+            XCTAssertEqual(config.devices.first?.maxChannels, good)
+        }
+    }
+
+    /// 2.2: a file-edited port outside 1...65535 used to decode clean and
+    /// first fail at request time as the device-fault exit 3, naming host
+    /// and port — operators debugged healthy cameras instead of their own
+    /// typo. The decoder now applies the range the `add` path already
+    /// checks, at load, naming the field.
+    func testRejectsPortsOutOfRangeAtLoad() throws {
+        for (key, bad) in [("rtsp_port", "70000"), ("rtsp_port", "-1"),
+                           ("http_port", "65536"), ("http_port", "-80")] {
+            let toml = """
+            [[devices]]
+            id = "cam-1"
+            vendor = "axis"
+            host = "192.0.2.90"
+            \(key) = \(bad)
+            username = "root"
+            """
+            let url = try temporaryConfigURL()
+            defer { try? FileManager.default.removeItem(at: url) }
+            try toml.write(to: url, atomically: true, encoding: .utf8)
+            XCTAssertThrowsError(try VigilConfig.load(from: url), "\(key) = \(bad)") { error in
+                XCTAssertEqual(error as? ConfigError, .portOutOfRange(deviceId: "cam-1", field: key))
+                XCTAssertTrue(error.localizedDescription.contains(key))
+            }
+        }
+        // The special spellings of the HTTP port stay legal: absent, and
+        // the 0 that means "no HTTP API".
+        for httpLine in ["", "http_port = 0", "http_port = 443"] {
+            let toml = """
+            [[devices]]
+            id = "cam-1"
+            vendor = "axis"
+            host = "192.0.2.90"
+            \(httpLine)
+            rtsp_port = 554
+            username = "root"
+            """
+            let url = try temporaryConfigURL()
+            defer { try? FileManager.default.removeItem(at: url) }
+            try toml.write(to: url, atomically: true, encoding: .utf8)
+            let config = try VigilConfig.load(from: url)
+            XCTAssertEqual(config.devices.first?.httpPort,
+                           httpLine.isEmpty || httpLine == "http_port = 0" ? nil : 443)
+        }
     }
 
     func testDefaultURLHonorsEnvironmentOverride() {

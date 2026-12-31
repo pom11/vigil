@@ -73,13 +73,18 @@ relocates it, and `lockout.json` beside it moves too. One `[[devices]]` table pe
 | `username` | required | device user |
 | `tls_pin` | none | 64-hex SHA-256 of the served certificate (https) |
 | `name` | none | display name |
-| `max_channels` | `16` | highest channel number vigil asks about |
+| `max_channels` | `16` | highest channel number vigil asks about; 1–256 |
 
 There is no `set` or `edit` command: to change an existing device's port, user,
-or pin, edit `vigil.toml`. Validation of a hand-edited file is limited and
-unknown keys are ignored, so re-check your spelling after an edit; a
-`password`, `passwd`, or `secret` key in the file is refused at load.
-`device rm` leaves a lockout record behind; re-adding the id clears it.
+or pin, edit `vigil.toml`. A hand-edited file is checked at load, and a bad
+line fails the load with a usage error naming the device and the key — never a
+silent default: a port outside 1…65535, a `tls_pin` that is not 64 hex
+characters (the separators the device UIs print are tolerated), a
+`max_channels` outside 1…256, or a key vigil does not know all refuse the
+file. A `password`, `passwd`, or `secret` key is refused too.
+`device rm` leaves a lockout record behind; re-adding the id clears it —
+and if that clearing itself fails (a corrupt `lockout.json`), the add still
+completes and says so with a WARNING; it does not fail.
 
 Passwords live in the Keychain only; before consulting it, vigil checks
 `VIGIL_PASSWORD_<ID>` in the environment — id upper-cased, `-` written as `_`
