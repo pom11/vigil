@@ -23,7 +23,7 @@ final class ConfigTests: XCTestCase {
             DeviceConfig(
                 id: "doorbell", vendor: .axis, host: "192.0.2.11",
                 httpPort: nil, rtspPort: 554, tls: true, username: "root",
-                tlsPin: "AAECAwQFBgc=", maxChannels: 4
+                tlsPin: String(repeating: "a1", count: 32), maxChannels: 4
             ),
         ]
     }
@@ -169,7 +169,7 @@ final class ConfigTests: XCTestCase {
         username = "root"
         http_port = 80
         tls = false
-        tls_pin = "AAECAwQFBgc="
+        tls_pin = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
         name = "Porch"
         """
         let url = try temporaryConfigURL()
@@ -177,7 +177,55 @@ final class ConfigTests: XCTestCase {
         try toml.write(to: url, atomically: true, encoding: .utf8)
         let config = try VigilConfig.load(from: url)
         XCTAssertEqual(config.devices.count, 1)
-        XCTAssertEqual(config.devices[0].tlsPin, "AAECAwQFBgc=")
+        XCTAssertEqual(config.devices[0].tlsPin, "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1")
+    }
+
+    /// 2.3: a file-edited `tls_pin` used to decode as a plain String, fail
+    /// the blind compare at request time, and the remediation named the
+    /// SERVED value — so a one-character typo told the operator to
+    /// overwrite a correct pin with an impostor's. The load-time guard
+    /// refuses any pin that cannot be a SHA-256 fingerprint, in the same
+    /// 64-hex form the `add` path already checks.
+    func testRejectsMalformedTlsPinAtLoad() throws {
+        let hex64 = String(repeating: "ab", count: 32)
+        for pin in [String(hex64.dropLast()), "aabbcc", "z" + String(hex64.dropFirst())] {
+            let toml = """
+            [[devices]]
+            id = "cam-1"
+            vendor = "axis"
+            host = "192.0.2.60"
+            http_port = 443
+            tls = true
+            username = "root"
+            tls_pin = "\(pin)"
+            """
+            let url = try temporaryConfigURL()
+            defer { try? FileManager.default.removeItem(at: url) }
+            try toml.write(to: url, atomically: true, encoding: .utf8)
+            XCTAssertThrowsError(try VigilConfig.load(from: url), "pin \(pin.count) chars") { error in
+                XCTAssertEqual(error as? ConfigError, .invalidTlsPin(deviceId: "cam-1"))
+                // Never the pin's value, always the field an operator can fix.
+                XCTAssertTrue(error.localizedDescription.contains("tls_pin"))
+            }
+        }
+        // The tolerated spellings survive: uppercase, colon-separated, same pin.
+        let coloned = stride(from: 0, to: hex64.count, by: 2)
+            .map { hex64[hex64.index(hex64.startIndex, offsetBy: $0)..<hex64.index(hex64.startIndex, offsetBy: $0 + 2)].uppercased() }
+            .joined(separator: ":")
+        let okToml = """
+        [[devices]]
+        id = "cam-1"
+        vendor = "axis"
+        host = "192.0.2.60"
+        tls = true
+        username = "root"
+        tls_pin = "\(coloned)"
+        """
+        let okURL = try temporaryConfigURL()
+        defer { try? FileManager.default.removeItem(at: okURL) }
+        try okToml.write(to: okURL, atomically: true, encoding: .utf8)
+        let config = try VigilConfig.load(from: okURL)
+        XCTAssertEqual(config.devices.first?.tlsPin, coloned)
     }
 
     func testDefaultURLHonorsEnvironmentOverride() {

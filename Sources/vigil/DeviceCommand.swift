@@ -176,6 +176,9 @@ extension CommandError {
                                 ?? "device \(deviceId.map { "'\($0)'" } ?? "an entry") carries a `\(key)` key; vigil never reads a password from the config file")
         case .writeFailed(let detail):
             return CommandError(.usage, "vigil.toml could not be written: \(detail)")
+        case .invalidTlsPin:
+            return CommandError(.usage, (error as LocalizedError).errorDescription
+                                ?? "a tls_pin is not a SHA-256 fingerprint — 64 hex characters, the form the device prints")
         }
     }
 }

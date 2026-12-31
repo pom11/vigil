@@ -20,6 +20,13 @@ public enum ConfigError: Error, Equatable, Sendable {
     case plaintextCredentialKey(deviceId: String?, key: String)
     /// The config directory could not be created or written.
     case writeFailed(String)
+    /// A device table's `tls_pin` can never match a served fingerprint.
+    /// A typo'd pin that decodes anyway fails the blind compare at request
+    /// time, and the remediation then names the SERVED value — so one
+    /// mistyped character would tell the operator to overwrite a correct
+    /// pin with an impostor's. It is therefore refused at load, in the
+    /// same 64-hex form the `add` path already checks.
+    case invalidTlsPin(deviceId: String)
 }
 
 extension ConfigError: LocalizedError {
@@ -32,6 +39,8 @@ extension ConfigError: LocalizedError {
         case .plaintextCredentialKey(let deviceId, let key):
             let who = deviceId.map { "device '\($0)'" } ?? "a device"
             return "\(who) has \(key) in the config file — a password there is ignored by vigil and readable by anyone with the file. Remove that line and store the secret in the Keychain instead (service io.github.pom11.vigil, account = the device id)."
+        case .invalidTlsPin(let deviceId):
+            return "device '\(deviceId)' has a tls_pin that is not a SHA-256 fingerprint — it must be 64 hex characters, the form the device prints (spaces, colons, dots and dashes between the pairs are fine). Correct the value yourself; never copy a served fingerprint into the file without checking it against the device out of band. To see what a device serves, remove the tls_pin line and run any command against the device."
         default:
             return nil
         }
@@ -121,6 +130,16 @@ public struct DeviceConfig: Codable, Sendable, Equatable {
         self.tls = try c.decodeIfPresent(Bool.self, forKey: .tls) ?? false
         self.username = try c.decode(String.self, forKey: .username)
         self.tlsPin = try c.decodeIfPresent(String.self, forKey: .tlsPin)
+        // 2.3: the same 64-hex check the `add` path applies. A pin that
+        // can never match decodes as a wrong-answer today: the request-time
+        // failure then names the SERVED value as the fix, so a typo'd pin
+        // instructs the operator to adopt an impostor's fingerprint.
+        if let pin = self.tlsPin {
+            let normalized = TLSPin.normalized(pin)
+            guard normalized.count == 64, normalized.allSatisfy({ $0.isHexDigit }) else {
+                throw ConfigError.invalidTlsPin(deviceId: self.id)
+            }
+        }
         self.name = try c.decodeIfPresent(String.self, forKey: .name)
         self.maxChannels = try c.decodeIfPresent(Int.self, forKey: .maxChannels) ?? 16
         try Config.validate(deviceId: self.id)
