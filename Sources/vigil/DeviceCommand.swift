@@ -424,16 +424,35 @@ struct DeviceAdd: Sendable {
 
         // 1.4c, item 1: a password change is exactly the moment the one-try
         // budget resets. Nothing else clears a rejection.
+        //
+        // 3.3: but the reset is a bonus this add grants, never a condition
+        // of it. Everything the command was asked to write is already on
+        // disk at this point — a clear() that fails (a corrupt guard file
+        // rethrows .corrupt) must not turn a COMPLETED add into an exit 2
+        // whose re-run says "already configured". It lands in the output
+        // as a warning and the exit code stays honest.
         let wasRejected = await deps.lockout.isRejected(id)
-        try await deps.lockout.clear(id)
+        var rejectionNote = ""
+        if wasRejected {
+            do {
+                try await deps.lockout.clear(id)
+            } catch {
+                rejectionNote = "; WARNING: \(id) still carries a stored rejection this command "
+                    + "could not clear: \(Output.sanitised(error)). The device IS added. "
+                    + "Repair or remove the lockout state file, then run `vigil device unlock \(id)`"
+            }
+        }
 
         let served = "\(ConfigStore.displayHost(device.host)):"
             + (device.httpPort.map(String.init) ?? "no HTTP API")
         deps.output.emit(
             text: "added \(id): \(vendor.rawValue) \(served) "
                 + "user \(device.username), password stored in the Keychain"
-                + (wasRejected ? "; cleared \(id)'s stored rejection because a new password was written" : ""),
-            json: AddedPayload(device: .init(device), rejectionsCleared: wasRejected)
+                + (wasRejected && rejectionNote.isEmpty
+                    ? "; cleared \(id)'s stored rejection because a new password was written"
+                    : "")
+                + rejectionNote,
+            json: AddedPayload(device: .init(device), rejectionsCleared: wasRejected && rejectionNote.isEmpty)
         )
     }
 
