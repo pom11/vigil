@@ -182,6 +182,9 @@ extension CommandError {
         case .unknownConfigKey:
             return CommandError(.usage, (error as LocalizedError).errorDescription
                                 ?? "the config file carries a key vigil does not know")
+        case .maxChannelsOutOfRange:
+            return CommandError(.usage, (error as LocalizedError).errorDescription
+                                ?? "max_channels must be a channel count: 1...256")
         }
     }
 }

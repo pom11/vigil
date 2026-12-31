@@ -33,6 +33,11 @@ public enum ConfigError: Error, Equatable, Sendable {
     /// the wrong port forever with no output saying a key was skipped.
     /// `deviceId` is the device table the key sits in, nil at the top level.
     case unknownConfigKey(key: String, deviceId: String?)
+    /// A device table's `max_channels` outside 1...256. A zero decoded
+    /// clean and read as "this recorder has no channels" at exit 0 — a
+    /// false empty recorder that invites a delete-and-re-add, which
+    /// additionally wipes the device's lockout budget.
+    case maxChannelsOutOfRange(deviceId: String)
 }
 
 extension ConfigError: LocalizedError {
@@ -50,6 +55,8 @@ extension ConfigError: LocalizedError {
         case .unknownConfigKey(let key, let deviceId):
             let who = deviceId.map { "device '\($0)'" } ?? "vigil.toml"
             return "\(who) has the key '\(key)', which vigil does not know — it would be silently ignored and the default used. Fix the spelling or remove the line; `vigil device ls` shows what is actually configured."
+        case .maxChannelsOutOfRange(let deviceId):
+            return "device '\(deviceId)' has a max_channels outside 1...256 — a recorder has at least one channel, and 0 would make it read as an empty one. Correct the number in vigil.toml; the device itself was not touched."
         default:
             return nil
         }
@@ -151,6 +158,13 @@ public struct DeviceConfig: Codable, Sendable, Equatable {
         }
         self.name = try c.decodeIfPresent(String.self, forKey: .name)
         self.maxChannels = try c.decodeIfPresent(Int.self, forKey: .maxChannels) ?? 16
+        // 2.4: a channel count has a floor of one and a top that only a
+        // typed mistake passes. 0 especially must not decode: it reads as
+        // "this recorder has no channels", a wrong answer that invites a
+        // delete-and-re-add and wipes the device's lockout budget with it.
+        guard (1...256).contains(self.maxChannels) else {
+            throw ConfigError.maxChannelsOutOfRange(deviceId: self.id)
+        }
         try Config.validate(deviceId: self.id)
     }
 

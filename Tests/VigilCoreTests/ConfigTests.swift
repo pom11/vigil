@@ -295,6 +295,47 @@ final class ConfigTests: XCTestCase {
         XCTAssertEqual(config.devices.first?.maxChannels, 8)
     }
 
+    /// 2.4: `max_channels = 0` used to decode clean and read as "this
+    /// recorder has no channels" at exit 0 — a false empty recorder that
+    /// invites a delete-and-re-add, which additionally wipes the device's
+    /// lockout budget. One channel now has to be at least one; the top
+    /// bound is a typed mistake, not a working NVR.
+    func testRejectsMaxChannelsOutsideOneToTwoHundredFiftySix() throws {
+        for bad in [0, -1, 257, 100000] {
+            let toml = """
+            [[devices]]
+            id = "nvr-1"
+            vendor = "hikvision"
+            host = "192.0.2.80"
+            username = "admin"
+            max_channels = \(bad)
+            """
+            let url = try temporaryConfigURL()
+            defer { try? FileManager.default.removeItem(at: url) }
+            try toml.write(to: url, atomically: true, encoding: .utf8)
+            XCTAssertThrowsError(try VigilConfig.load(from: url), "max_channels = \(bad)") { error in
+                XCTAssertEqual(error as? ConfigError, .maxChannelsOutOfRange(deviceId: "nvr-1"))
+                XCTAssertTrue(error.localizedDescription.contains("max_channels"))
+            }
+        }
+        // The ends of the accepted range still load.
+        for good in [1, 256] {
+            let toml = """
+            [[devices]]
+            id = "nvr-1"
+            vendor = "hikvision"
+            host = "192.0.2.80"
+            username = "admin"
+            max_channels = \(good)
+            """
+            let url = try temporaryConfigURL()
+            defer { try? FileManager.default.removeItem(at: url) }
+            try toml.write(to: url, atomically: true, encoding: .utf8)
+            let config = try VigilConfig.load(from: url)
+            XCTAssertEqual(config.devices.first?.maxChannels, good)
+        }
+    }
+
     func testDefaultURLHonorsEnvironmentOverride() {
         // The environment IS the subject, so this test owns it outright:
         // setenv/unsetenv around, never an ambient value. An inherited
