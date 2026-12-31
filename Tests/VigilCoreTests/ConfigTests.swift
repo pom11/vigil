@@ -228,6 +228,73 @@ final class ConfigTests: XCTestCase {
         XCTAssertEqual(config.devices.first?.tlsPin, coloned)
     }
 
+    /// 2.5: a keyed container reads only declared keys, so a misspelled
+    /// one — `rtsp_prot` for `rtsp_port` — was silently skipped and the
+    /// default applied: vigil dials the wrong port forever with no output
+    /// saying a key was skipped. The load now rejects any key it does not
+    /// know, per device table and at the top level.
+    func testRejectsUnknownKeysAtLoad() throws {
+        // The classic typo: the file says 8554, the device gets 554.
+        let typo = """
+        [[devices]]
+        id = "cam-1"
+        vendor = "axis"
+        host = "192.0.2.70"
+        rtsp_prot = 8554
+        username = "root"
+        """
+        let url = try temporaryConfigURL()
+        defer { try? FileManager.default.removeItem(at: url) }
+        try typo.write(to: url, atomically: true, encoding: .utf8)
+        XCTAssertThrowsError(try VigilConfig.load(from: url)) { error in
+            XCTAssertEqual(error as? ConfigError, .unknownConfigKey(key: "rtsp_prot", deviceId: "cam-1"))
+            let message = error.localizedDescription
+            XCTAssertTrue(message.contains("rtsp_prot"), "message must name the key: \(message)")
+            XCTAssertTrue(message.contains("cam-1"), "and the device it was written under: \(message)")
+        }
+
+        // A top-level stray table is a stray key too.
+        let strayTop = """
+        [watch]
+        interval = 5
+
+        [[devices]]
+        id = "cam-1"
+        vendor = "axis"
+        host = "192.0.2.70"
+        username = "root"
+        """
+        let topURL = try temporaryConfigURL()
+        defer { try? FileManager.default.removeItem(at: topURL) }
+        try strayTop.write(to: topURL, atomically: true, encoding: .utf8)
+        XCTAssertThrowsError(try VigilConfig.load(from: topURL)) { error in
+            XCTAssertEqual(error as? ConfigError, .unknownConfigKey(key: "watch", deviceId: nil))
+        }
+
+        // Both current spellings of every declared key still load: the
+        // snake_case file form and the camelCase form that
+        // .convertFromSnakeCase passes through unchanged.
+        let both = """
+        [[devices]]
+        id = "cam-1"
+        vendor = "axis"
+        host = "192.0.2.70"
+        http_port = 80
+        rtspPort = 554
+        tls = true
+        tls_pin = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        username = "root"
+        name = "Porch"
+        maxChannels = 8
+        """
+        let okURL = try temporaryConfigURL()
+        defer { try? FileManager.default.removeItem(at: okURL) }
+        try both.write(to: okURL, atomically: true, encoding: .utf8)
+        let config = try VigilConfig.load(from: okURL)
+        XCTAssertEqual(config.devices.first?.rtspPort, 554)
+        XCTAssertEqual(config.devices.first?.maxChannels, 8)
+    }
+
     func testDefaultURLHonorsEnvironmentOverride() {
         // The environment IS the subject, so this test owns it outright:
         // setenv/unsetenv around, never an ambient value. An inherited

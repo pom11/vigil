@@ -27,6 +27,12 @@ public enum ConfigError: Error, Equatable, Sendable {
     /// pin with an impostor's. It is therefore refused at load, in the
     /// same 64-hex form the `add` path already checks.
     case invalidTlsPin(deviceId: String)
+    /// The config file carries a key vigil does not know. A keyed decoder
+    /// reads only declared keys, so a misspelled one (`rtsp_prot` for
+    /// `rtsp_port`) silently kept the default: the device was dialed at
+    /// the wrong port forever with no output saying a key was skipped.
+    /// `deviceId` is the device table the key sits in, nil at the top level.
+    case unknownConfigKey(key: String, deviceId: String?)
 }
 
 extension ConfigError: LocalizedError {
@@ -41,6 +47,9 @@ extension ConfigError: LocalizedError {
             return "\(who) has \(key) in the config file — a password there is ignored by vigil and readable by anyone with the file. Remove that line and store the secret in the Keychain instead (service io.github.pom11.vigil, account = the device id)."
         case .invalidTlsPin(let deviceId):
             return "device '\(deviceId)' has a tls_pin that is not a SHA-256 fingerprint — it must be 64 hex characters, the form the device prints (spaces, colons, dots and dashes between the pairs are fine). Correct the value yourself; never copy a served fingerprint into the file without checking it against the device out of band. To see what a device serves, remove the tls_pin line and run any command against the device."
+        case .unknownConfigKey(let key, let deviceId):
+            let who = deviceId.map { "device '\($0)'" } ?? "vigil.toml"
+            return "\(who) has the key '\(key)', which vigil does not know — it would be silently ignored and the default used. Fix the spelling or remove the line; `vigil device ls` shows what is actually configured."
         default:
             return nil
         }
@@ -227,6 +236,12 @@ public struct VigilConfig: Codable, Sendable, Equatable {
         // documented to propagate out of decode, so re-throw ours as-is.
         let decoder = TOMLDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
+        // 2.5 ahead of the typed decode: a keyed container reads only the
+        // keys it declares, so a misspelled one is SKIPPED, silently, and
+        // the default applies. One cheap raw pass compares the file's own
+        // spellings against what vigil declares; anything else is named
+        // and refused before a single value is honoured.
+        try Config.rejectUnknownKeys(in: data)
         do {
             return try decoder.decode(VigilConfig.self, from: data)
         } catch let e as ConfigError {
@@ -270,6 +285,48 @@ public struct VigilConfig: Codable, Sendable, Equatable {
 enum Config {
     /// The device-id pattern from the plan: `^[a-z0-9][a-z0-9-]{0,31}$`.
     static let deviceIdPattern = "^[a-z0-9][a-z0-9-]{0,31}$"
+
+    /// Device-table keys vigil knows, spelled as a file may write them:
+    /// the snake_case file form, and the camelCase form that
+    /// `.convertFromSnakeCase` passes through untouched (measured: it
+    /// decodes today, so refusing it now would break a working file).
+    /// The three credential keys are listed because their OWN check —
+    /// plaintextCredentialKey, with the password-shaped message — is the
+    /// one that must report them; this gate stays silent on them.
+    static let knownDeviceKeys: Set<String> = [
+        "id", "vendor", "host", "username", "tls", "name",
+        "http_port", "rtsp_port", "tls_pin", "max_channels",
+        "httpPort", "rtspPort", "tlsPin", "maxChannels",
+        "password", "passwd", "secret",
+    ]
+
+    /// Reject keys vigil does not know, before the typed decoder — which
+    /// reads only declared keys and would skip anything else without a
+    /// word — gets to honour the rest of the file. Sorted key order keeps
+    /// the reported key stable for a hand-written file.
+    static func rejectUnknownKeys(in data: Data) throws {
+        // Raw pass, identity key strategy: these are the file's own
+        // spellings being compared. A document this cannot even read is
+        // the typed decoder's problem to report, not this gate's.
+        let doc: [String: TOMLValue]
+        do {
+            doc = try TOMLDecoder().decode([String: TOMLValue].self, from: data)
+        } catch {
+            return
+        }
+        if let stray = doc.keys.sorted().first(where: { $0 != "devices" }) {
+            throw ConfigError.unknownConfigKey(key: stray, deviceId: nil)
+        }
+        guard case .array(let tables)? = doc["devices"] else { return }
+        for table in tables {
+            guard case .table(let keys) = table else { continue }  // malformed entries: the typed decode reports
+            var deviceId: String?
+            if case .string(let id)? = keys["id"] { deviceId = id }
+            if let stray = keys.keys.sorted().first(where: { !knownDeviceKeys.contains($0) }) {
+                throw ConfigError.unknownConfigKey(key: stray, deviceId: deviceId)
+            }
+        }
+    }
 
     static func validate(deviceId id: String) throws {
         guard id.range(of: deviceIdPattern, options: .regularExpression) != nil else {

@@ -179,6 +179,9 @@ extension CommandError {
         case .invalidTlsPin:
             return CommandError(.usage, (error as LocalizedError).errorDescription
                                 ?? "a tls_pin is not a SHA-256 fingerprint — 64 hex characters, the form the device prints")
+        case .unknownConfigKey:
+            return CommandError(.usage, (error as LocalizedError).errorDescription
+                                ?? "the config file carries a key vigil does not know")
         }
     }
 }
