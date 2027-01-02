@@ -140,6 +140,19 @@ else
   failn=$((failn + 1))
 fi
 
+# --- floor: a harness that ran fewer cases is not a pass -----------------------
+# Cases above run top to bottom with no loop: if one dies silently (a helper
+# that exits, an early return, a deleted block), everything after it is simply
+# gone and the summary would read green off the survivors. The floor is the
+# case count as written — adding cases never breaks it, losing them does.
+EXPECT_MIN=7
+ran=$((passn + failn))
+if [ "$ran" -lt "$EXPECT_MIN" ]; then
+  printf 'FAIL %-22s ran=%s want>=%s — cases are missing, not passing\n' \
+    "case_floor" "$ran" "$EXPECT_MIN"
+  failn=$((failn + 1))
+fi
+
 # --- summary ---------------------------------------------------------------------
 printf 'testcount_test: %d/%d passed\n' "$passn" "$((passn + failn))"
 if [ "$failn" -gt 0 ]; then

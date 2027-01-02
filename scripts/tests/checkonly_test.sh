@@ -13,19 +13,19 @@
 # at a throwaway git repo under a mktemp root, so no case ever runs
 # `swift build`/`swift test` for real — except the `all_token` case,
 # which proves the token `all` passes validation by reaching steps that
-# fail fast on the missing manifest (battery rc 1, never rc 2).
+# fail fast (battery rc 1, never rc 2). Nothing here needs a Swift
+# toolchain: the all_token case asks only that the steps RUN and FAIL,
+# which holds whether `swift build` dies on a missing manifest or on a
+# missing `swift` binary. It asserts the build row carries a numeric rc
+# so the case cannot pass off steps that never ran.
 #
 # Exit: 0 all cases pass | 1 any case fails.
 #
 # bash 3.2 (macOS default): no nested process substitution, no
-# `|| { ...; continue; }`. Keep those out.
+# `|| { ...; continue; }`. Keep those out. This harness runs on
+# ubuntu-latest in CI too — no BSD-only tool in here.
 
 set -u
-
-if ! command -v swift >/dev/null 2>&1; then
-  echo "checkonly_test: swift not on PATH — the all_token case cannot run" >&2
-  exit 1
-fi
 
 SELF_DIR=$(cd "$(dirname "$0")" && pwd)
 CHECK="$SELF_DIR/../check.sh"
@@ -172,6 +172,34 @@ if [ "$ALL_RC" = "1" ] && ! printf '%s\n' "$ALL_OUT" | grep -q "unknown step"; t
 else
   printf 'FAIL %-22s rc=%s\n' "all_token_passes" "$ALL_RC"
   printf '%s\n' "$ALL_OUT"
+  failn=$((failn + 1))
+fi
+
+# The rc alone does not prove work happened, and this case is the one place
+# a toolchain may or may not exist: a run with no Swift at all still reaches
+# the steps, so the build row must carry a numeric rc — a build failure code
+# where `swift` is installed (macOS), 127 where it is not (ubuntu-latest).
+# A `-` there would mean the step was skipped and rc 1 would be a verdict off
+# zero executed work — the exact fail-open this harness exists to prevent.
+if printf '%s\n' "$ALL_OUT" | grep -qE '^build +\| +[0-9]'; then
+  printf 'PASS %-22s build row has a numeric rc\n' "all_token_steps_ran"
+  passn=$((passn + 1))
+else
+  printf 'FAIL %-22s build row shows no rc — no step executed\n' "all_token_steps_ran"
+  printf '%s\n' "$ALL_OUT"
+  failn=$((failn + 1))
+fi
+
+# --- floor: a harness that ran fewer cases is not a pass -----------------------
+# Cases above run top to bottom with no loop: if one dies silently (a helper
+# that exits, an early return, a deleted block), everything after it is simply
+# gone and the summary would read green off the survivors. The floor is the
+# case count as written — adding cases never breaks it, losing them does.
+EXPECT_MIN=24
+ran=$((passn + failn))
+if [ "$ran" -lt "$EXPECT_MIN" ]; then
+  printf 'FAIL %-22s ran=%s want>=%s — cases are missing, not passing\n' \
+    "case_floor" "$ran" "$EXPECT_MIN"
   failn=$((failn + 1))
 fi
 
