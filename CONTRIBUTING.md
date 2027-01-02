@@ -70,6 +70,26 @@ Settings (env):
   gives the test run a fresh mktemp sandbox instead.
 - `VIGIL_STREAM_SMOKE=1` — run the `smoke` step.
 
+## Where the checks run
+
+CI splits the work across two runners. `build-test` needs a Swift toolchain
+and stays on `macos-15`. `hygiene` is the public-repo content gate plus the
+gate scripts' own harnesses — bash, `git` and `grep` and nothing else — so it
+runs on `ubuntu-latest`, where it never waits behind the Mac runner pool.
+
+That split is a constraint on the scripts, not just on CI: anything in
+`scripts/hygiene.sh`, `scripts/check.sh` or `scripts/tests/` has to work on
+both userlands, so no BSD-only or GNU-only tool (`sed -i`, `grep -P`,
+`stat -f`, BSD `date`) and no bash beyond 3.2, the macOS default — the
+harnesses run under bash 3.2 locally and bash 5.2 in CI. Each harness also
+carries a case-count floor: fewer cases executed than the file holds is a
+failure, never a green `N/N`.
+
+```console
+$ bash scripts/hygiene.sh .                 # the content gate alone
+$ bash scripts/tests/hygiene_test.sh        # one harness
+```
+
 ## Pull requests
 
 Open a **draft** PR from a branch off `main`; the maintainer reviews and
