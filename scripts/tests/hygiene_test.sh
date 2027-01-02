@@ -187,6 +187,19 @@ got=$(VIGIL_CHECK_ONLY=scrub VIGIL_CHECK_DIR="$d" VIGIL_SCRUB_BASE=HEAD~1 \
   VIGIL_CONFIG="$CFG" bash "$CHECK" >/dev/null 2>&1; printf '%s' "$?")
 expect_rc "scrub_control_ok" 0 "$got"
 
+# --- floor: a harness that ran fewer cases is not a pass -----------------------
+# Cases above run top to bottom with no loop: if one dies silently (a helper
+# that exits, an early return, a deleted block), everything after it is simply
+# gone and the summary would read green off the survivors. The floor is the
+# case count as written — adding cases never breaks it, losing them does.
+EXPECT_MIN=16
+ran=$((passn + failn))
+if [ "$ran" -lt "$EXPECT_MIN" ]; then
+  printf 'FAIL %-22s ran=%s want>=%s — cases are missing, not passing\n' \
+    "case_floor" "$ran" "$EXPECT_MIN"
+  failn=$((failn + 1))
+fi
+
 # --- summary -------------------------------------------------------------------
 printf 'hygiene_test: %d/%d passed\n' "$passn" "$((passn + failn))"
 if [ "$failn" -gt 0 ]; then

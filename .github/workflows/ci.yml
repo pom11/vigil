@@ -62,8 +62,25 @@ jobs:
 
   hygiene:
     name: hygiene
-    runs-on: macos-15
+    runs-on: ubuntu-latest
     timeout-minutes: 10
+    # This job needs no Swift and no Xcode: it runs bash + git + grep only
+    # (scripts/hygiene.sh over the tracked tree and the commit messages, then
+    # the three gate harnesses under scripts/tests/). It used to sit on
+    # macos-15, so a content gate queued behind the Mac runner pool: twice
+    # since 2026-12-31 GitHub had no free hosted Mac runner for 15 minutes and
+    # ended the job ("The job was not acquired by Runner of type hosted")
+    # without running a single step — main red over nothing. The Mac pool
+    # stays with build-test above, which does need a toolchain.
+    #
+    # Two portability seams hold this job on Linux AND on the Mac, because
+    # scripts/check.sh runs the same harnesses through its `gates` step on the
+    # operator's macOS box:
+    #   - GNU vs BSD userland: no `sed -i`, no `grep -P`, no BSD `stat -f`,
+    #     no BSD `date -j`; verified against ubuntu:24.04 (GNU grep 3.11,
+    #     GNU sed 4.9) as well as against BSD grep on macOS.
+    #   - bash 3.2 is the oldest interpreter (macOS default): no nested
+    #     process substitution, no `|| { ...; continue; }`.
     steps:
       - uses: actions/checkout@v4
         with:
